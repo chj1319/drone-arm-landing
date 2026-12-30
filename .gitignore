@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+
+# 실행하면 생기는 파일
+MUJOCO_LOG.TXT
+/*.mp4
