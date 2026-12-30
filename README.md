@@ -45,7 +45,7 @@
 
 ## 실행
 
-Python 3.10 이상이 필요하고, GPU는 없어도 됩니다.
+Python 3.10 이상이 필요하고, GPU는 없어도 됩니다(GPU는 [학습](#gpu로-학습하기)에만 씁니다).
 
 ```bash
 python -m venv .venv
@@ -124,6 +124,32 @@ python train.py --steps 5000000 --out my_policy.npz
 python train.py --joint --init policy.npz --steps 2500000 --out my_joint.npz
 ```
 
+### GPU로 학습하기
+
+NVIDIA GPU가 있으면 시뮬레이션 4,096개를 동시에 돌리며 학습할 수 있습니다. 물리는 [MuJoCo Warp](https://mujoco.readthedocs.io/en/latest/mjwarp/)가 계산하고, 팔과 드론 제어기는 같은 계산을 GPU 코드로 옮겼습니다. 학습 결과 파일은 CPU 쪽 `sim.py --policy`에서 그대로 씁니다.
+
+```bash
+pip install -r requirements-gpu.txt
+python train_gpu.py --steps 40000000 --out my_policy.npz
+python check_gpu.py                 # 제어기를 고친 뒤 CPU와 GPU가 같게 움직이는지 확인
+python check_gpu.py --stats 120     # 성공률까지 비교
+```
+
+노트북용 RTX 5060(8GB)에서 잰 학습 속도입니다. 단계는 정책이 한 번 결정하는 20ms입니다.
+
+| 학습 방법 | 동시에 도는 수 | 초당 단계 |
+|---|---|---|
+| CPU `train.py` | 16 | 약 4천 |
+| GPU `train_gpu.py` | 1,024 | 약 6만 |
+| GPU `train_gpu.py` | 4,096 | 약 12만~17만 |
+| GPU `train_gpu.py` | 16,384 | 약 24만 |
+
+4,096개일 때 GPU 메모리는 약 1GB를 씁니다. 처음부터 4,000만 단계를 5분 40초 동안 학습한 정책은 카메라 화면까지 그린 CPU 시뮬레이션에서 원 0.7m/s 120/120, 불규칙 0.7m/s 120/120, 불규칙 1.0m/s 91/120번 성공했습니다. 다만 멈춘 패드에 닿는 속도는 초속 0.74m로 `policy.npz`보다 빠릅니다.
+
+잡음을 끄고 같은 조건으로 60번 날려 보면 CPU와 GPU의 성공·실패 판정이 모두 같습니다. 착지 직전까지 드론 위치 차이는 보통 0.3mm 이하이고, 몇 번은 단계가 바뀌는 순간이 갈려 최대 31cm까지 벌어졌습니다. 잡음을 켜고 잰 성공률(CPU 120번, GPU 2,048번)은 12개 조건 모두 오차 범위 안에서 같습니다.
+
+GPU 학습은 팔이 속도를 알려 주는 조건만 다룹니다. `arm.py`, `drone.py`, `sim.py`를 고치면 `gpu_sim.py`도 같이 고쳐야 합니다.
+
 ## 파일
 
 | 파일 | 하는 일 |
@@ -135,6 +161,8 @@ python train.py --joint --init policy.npz --steps 2500000 --out my_joint.npz
 | `policy.py` | 학습한 보정값 계산 |
 | `policy.npz`, `policy_joint.npz` | 드론만 학습한 가중치, 드론과 팔을 함께 학습한 가중치 |
 | `train.py` | 보정값 강화학습 |
+| `gpu_sim.py`, `train_gpu.py` | GPU용 시뮬레이션과 강화학습 |
+| `check_gpu.py` | CPU와 GPU 시뮬레이션이 같은지 확인 |
 | `benchmark.py` | 조건별 성공률 표 |
 | `render_video.py` | 기록된 비행을 1080p 영상으로 만들기 |
 | `docs/related_papers.md` | 관련 논문 13편 |
