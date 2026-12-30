@@ -11,8 +11,8 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from drone import Vision
-from hardware import AIRFRAME
-from scene import HERE, IMG_H, IMG_W, build
+from hardware import AIRFRAME, DRONES, CAM_H, CAM_W
+from scene import HERE, build
 
 W, H, FPS = 1920, 1080, 30
 FONTS = ["/usr/share/fonts/truetype/nanum/NanumSquareB.ttf", "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
@@ -83,12 +83,12 @@ def hud(img, pip, x, scene, slow):
         d.rounded_rectangle((W - 48 - 250, 48, W - 48, 108), 18, fill=INK)
         d.text((W - 48 - 125, 78), "4배 느리게", "white", f2, anchor="mm")
     else:
-        pw, ph = 480, 360
+        pw, ph = 576, 324
         x0, y0 = W - 48 - pw, 48
         mask = Image.new("L", (pw, ph), 0); ImageDraw.Draw(mask).rounded_rectangle((0, 0, pw, ph), 16, fill=255)
         d.rounded_rectangle((x0 - 6, y0 - 6, x0 + pw + 6, y0 + ph + 56), 20, fill=white)
         lay.paste(Image.fromarray(cv2.resize(pip, (pw, ph), interpolation=cv2.INTER_AREA)), (x0, y0), mask)
-        d.text((x0 + 8, y0 + ph + 12), "드론 카메라", INK, f2)
+        d.text((x0 + 8, y0 + ph + 12), "위에 고정한 웹캠", INK, f2)
     rel = x["drone"] - x["pad"]
     off, high = np.linalg.norm(rel[:2]) * 100, max(rel[2] - AIRFRAME.leg, 0) * 100
     d.rounded_rectangle((48, H - 158, 48 + 470, H - 48), 18, fill=white)
@@ -103,8 +103,8 @@ def _chunk(a):
     """프레임 묶음 하나를 그린다."""
     scene, frames, idx, part = a
     log, dt = scene["log"], scene["log"][1]["t"] - scene["log"][0]["t"]
-    m = build(); d = mujoco.MjData(m); eye = Vision()
-    main, small = mujoco.Renderer(m, H, W), mujoco.Renderer(m, IMG_H, IMG_W)
+    m = build(DRONES.get(scene.get("drone"), AIRFRAME)); d = mujoco.MjData(m); eye = Vision()
+    main, small = mujoco.Renderer(m, H, W), mujoco.Renderer(m, CAM_H, CAM_W)
     F = mujoco.mjtRndFlag
     main.scene.flags[F.mjRND_FOG] = 1
     small.scene.flags[F.mjRND_SHADOW] = small.scene.flags[F.mjRND_REFLECTION] = 0   # sim.py의 카메라와 같은 화면
@@ -130,11 +130,11 @@ def _chunk(a):
         img = main.render()
         pip = None
         if not slow:
-            small.update_scene(d, camera="uav_down"); pip = small.render().copy()
+            small.update_scene(d, camera="webcam"); pip = small.render().copy()
             eye(pip); c, ids = eye.last
             if ids is not None:
                 for q in c:
-                    cv2.polylines(pip, [np.round(q).astype(int)], True, (240, 120, 40), 4, cv2.LINE_AA)
+                    cv2.polylines(pip, [np.round(q).astype(int)], True, (240, 120, 40), 10, cv2.LINE_AA)
         out.append_data(hud(img, pip, x, scene, slow))
     out.close()
     return part

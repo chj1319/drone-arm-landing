@@ -207,9 +207,10 @@ class Pilot:
     SAFE = .12 * L  # 마지막으로 안전한지 확인하는 높이 [m]. 통과하지 못하면 이 위에서 기다린다
     SAFE_V, SAFE_TILT, SAFE_OFF = .15, 8., .12 * L       # 통과 조건: 패드와의 속도 차 [m/s], 기울기 [도], 중심 오차 [m]
     QUIT_V, QUIT_TILT = .25, 12.     # 그 아래에서 이보다 나빠지면 포기하고 다시 올라간다
-    SINK, SINK_LOW = .4, .15        # 내려가는 속도의 한계. LOW 아래에서는 뒤쪽 값 [m/s]
-    LOW = .25 * L
-    TOUCH, FADE = .010, .5          # 이 높이까지 내려오면 추력을 줄이기 시작해 이 시간에 걸쳐 끈다 [m], [s]
+    SINK, SINK_LOW = .4, .10        # 내려가는 속도의 한계. LOW 아래에서는 뒤쪽 값 [m/s]
+    LOW = .4 * L
+    TOUCH, FADE, EASE = .012, .6, 1.        # 이 높이부터는 추력을 조금(EASE [m/s^2]) 줄인 채 가라앉다가, FADE초의 뒤쪽 절반에 걸쳐 끈다 [m], [s]
+    LOST, FALL = .4, .4             # 이만큼 화면에 안 보이면 착륙을 멈추고 이 속도로 곧장 내려온다 [s], [m/s]
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
     def __init__(self, link, f=AIRFRAME):
@@ -225,8 +226,8 @@ class Pilot:
         if s != self.state:
             self.state, self.t_state = s, t
 
-    def step(self, t, dt, p, v, tilt, act=None):
-        """p, v: 드론 자신이 추정한 위치·속도. tilt: 자신이 아는 기울기 [도]. 반환: 목표 가속도 또는 None(모터 정지).
+    def step(self, t, dt, p, v, tilt, push, act=None):
+        """p, v: 드론 자신이 추정한 위치·속도. tilt: 자신이 아는 기울기 [도], push: 추정한 위로 미는 힘(가속도). 반환: 목표 가속도 또는 None(모터 정지).
 
         act: 학습한 보정값 [수평 가속도 x, y (m/s^2), 추가 하강 속도 (m/s)]. 접근 단계에서는 쓰지 않는다.
         """
@@ -305,5 +306,5 @@ class Pilot:
         if act is not None and self.state != "접근":
             acc[:2] += act[:2]
         if self.drop is not None:                 # 닿을 높이에서는 늦게 오는 화면으로 버티려 하지 않고 추력을 고르게 줄인다
-            acc[2] = -G * (t - self.drop) / self.FADE
+            acc[2] = -push - self.EASE - G * max(t - self.drop - .5 * self.FADE, 0.) / (.5 * self.FADE)
         return acc

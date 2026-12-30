@@ -1,6 +1,6 @@
 """하드웨어 설정. 팔, 패드, 드론이 바뀌면 이 파일의 숫자부터 바꾼다.
 
-지금 조합은 3D 프린트로 만드는 SO-101 팔(12V STS3215 모터 5개), Flix 크기의 출력 프레임 드론, 위에 고정한 웹캠이다.
+지금 조합은 3D 프린트로 만드는 SO-101 팔(12V STS3215 모터 5개), 소형 드론 LiteWing(완제품), 위에 고정한 웹캠이다. 드론을 직접 출력하려면 FLIX를 쓴다.
 드론에는 카메라가 없다. PC가 웹캠으로 드론과 패드를 함께 보고, 드론에는 Wi-Fi로 자세와 추력을 보낸다.
 [제원]은 공개된 값, [모델]은 SO-101 저장소의 시뮬레이션 파일에 있는 값, [가정]은 실물에서 재서 고쳐야 하는 값이다.
 """
@@ -30,21 +30,27 @@ HELP_SPEED, HELP_ACC = .3, 2.           # 그때의 속도 [m/s], 가속도 [m/s
 # ---------------------------------------------------------------- 드론
 @dataclass(frozen=True)
 class Airframe:
-    mass: float = .070                  # 이륙 무게 [kg]. Flix 약 65g에 마커와 다리 5g [제원, 가정]
-    thrust: float = .35                 # 모터 하나의 최대 추력 [N]. 넷을 합치면 무게의 약 2배 [가정]
-    motor_lag: float = .05              # 모터 추력이 명령을 따라가는 시간 상수 [s] [가정]
-    motor_x: float = .0424              # 중심에서 모터까지 앞뒤, 좌우 거리 [m] [제원]
-    motor_y: float = .0424
-    motor_z: float = .012               # 몸체 원점에서 프로펠러까지의 높이 [m] [가정]
-    rotor: float = .0325                # 프로펠러 반지름 [m]. 65mm [제원]
-    yaw: float = .0043                  # 추력 1N당 몸체를 돌리는 힘 [Nm] [가정]
-    leg: float = .025                   # 몸체 원점에서 착륙 다리 끝까지 내려간 거리 [m] [가정]
-    leg_xy: float = .036                # 중심에서 다리까지 앞뒤, 좌우 거리 [m] [가정]
-    top: float = .030                   # 몸체 원점에서 위쪽 마커까지의 높이 [m] [가정]
-    tag: float = .040                   # 위쪽 마커 한 변 [m] [가정]
+    mass: float                         # 이륙 무게 [kg]
+    thrust: float                       # 모터 하나의 최대 추력 [N]
+    motor_x: float                      # 중심에서 모터까지 앞뒤, 좌우 거리 [m]
+    motor_y: float
+    rotor: float                        # 프로펠러 반지름 [m]
+    # 아래는 전부 [가정]
+    motor_lag: float = .05              # 모터 추력이 명령을 따라가는 시간 상수 [s]
+    motor_z: float = .012               # 몸체 원점에서 프로펠러까지의 높이 [m]
+    yaw: float = .0043                  # 추력 1N당 몸체를 돌리는 힘 [Nm]
+    leg: float = .025                   # 몸체 원점에서 착륙 다리 끝까지 내려간 거리 [m]
+    leg_xy: float = .032                # 중심에서 다리까지 앞뒤, 좌우 거리 [m]
+    top: float = .030                   # 몸체 원점에서 위쪽 마커까지의 높이 [m]
+    tag: float = .040                   # 위쪽 마커 한 변 [m]
 
 
-AIRFRAME = Airframe()
+# LiteWing 45g [제원] + 배터리 약 17g + 마커와 다리 5g [가정]. 프로펠러 55mm [제원], 모터 사이 대각선 10cm, 추력은 무게의 약 1.9배 [가정]
+LITEWING = Airframe(mass=.067, thrust=.31, motor_x=.036, motor_y=.036, rotor=.0275)
+# Flix 약 65g + 마커와 다리 5g. 모터 위치와 프로펠러 65mm는 공개된 값, 추력은 무게의 약 2배 [가정]
+FLIX = Airframe(mass=.070, thrust=.35, motor_x=.0424, motor_y=.0424, rotor=.0325)
+AIRFRAME = LITEWING
+DRONES = {"litewing": LITEWING, "flix": FLIX}
 
 
 def random_airframe(rng):
@@ -75,7 +81,7 @@ CAM_BIAS = np.array([.004, .004, .006]) # 마커 크기와 카메라 보정이 �
 WIFI_LATE, WIFI_JIT = (.005, .035), .01 # 명령이 드론에 도착하기까지 [s]
 WIFI_MISS = .02                         # 사라지는 명령의 비율
 LATE_ERR = .015                         # 웹캠 지연을 미리 재어 PC에 적어 둘 때의 오차 [s]. Wi-Fi 지연은 항상 20ms로 친다
-START = np.array([[-.2, .25, .5], [.2, .5, .75]])       # 드론이 나타나는 곳: 팔 앞뒤 x, 옆으로 |y|, 높이 [m]
+START = np.array([[-.15, .25, .35], [.15, .45, .6]])     # 드론이 나타나는 곳: 팔 앞뒤 x, 옆으로 |y|, 높이 [m]
 
 # ---------------------------------------------------------------- 합격 기준. 전부 만족해야 성공이다
 MAX_OFF, MAX_SLIP = .07, .02            # 패드 중심 오차, 닿은 뒤 밀린 거리 [m]

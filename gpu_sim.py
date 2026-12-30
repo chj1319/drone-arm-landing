@@ -41,7 +41,7 @@ HOME = wp.vec3(*HOME_)
 P_ = D.Pilot
 HOVER, GATE, CALM, WAIT, CALM_MAX = P_.HOVER, P_.GATE, P_.CALM, P_.WAIT, P_.CALM_MAX
 G, FOCAL, ARM_LAG, PC_DT = D.G, float(D.F), ARM_LAG_, D.PC_DT
-TOUCH, FADE = P_.TOUCH, P_.FADE
+TOUCH, FADE, EASE, LOST, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.LOST, P_.FALL
 SELF_K, UP_G = wp.vec3(*D.SELF_K), wp.vec3(0., 0., D.G)
 CAM_POS, CAM_X, CAM_Y = wp.vec3(*H.CAM_POS), H.CAM_W / 2., H.CAM_H / 2.
 CAM_LATE0, CAM_LATE1, CAM_JIT, CAM_MISS, LATE_ERR = *H.CAM_LATE, H.CAM_JIT, H.CAM_MISS, H.LATE_ERR
@@ -580,7 +580,7 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, act: vec_act
     if use_act == 1 and s.state != APPROACH:
         acc = acc + wp.vec3(act[0], act[1], 0.)
     if s.drop >= 0.:
-        acc = wp.vec3(acc[0], acc[1], -G * (t - s.drop) / FADE)
+        acc = wp.vec3(acc[0], acc[1], -s.b[2] - EASE - G * wp.max(t - s.drop - .5 * FADE, 0.) / (.5 * FADE))
     return s, acc, 1
 
 
@@ -708,7 +708,9 @@ def think(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp.
         s.next = wp.vec3(a[3], a[4], a[5])
     on = 1
     acc = wp.vec3()
-    if s.ready == 1:
+    if s.ready == 1 and t - s.last_seen > LOST and s.state != LANDED and s.drop < 0.:
+        acc = wp.cw_mul(KV, wp.vec3(0., 0., -FALL) - s.v) - s.b
+    elif s.ready == 1:
         s2, acc2, on2 = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(s.up[2], -1., 1.))), a, use_act)
         s = s2
         acc = acc2

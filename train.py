@@ -33,13 +33,25 @@ class Env:
         self.speed = {"random": self.rng.uniform(.08, .3 if self.joint else .25), "circle": self.rng.uniform(.08, .25), "static": 0.}[kind]
         self.kind = kind
         self.s.reset(kind, self.speed, int(self.rng.integers(10**6, 2**31)))    # 평가용 seed(0~9999)와 겹치지 않게
+        self.s.sense()
         self._skip()
         self.phi = self._potential()
         return self.view()
 
     def _skip(self):
         while not self.s.done and self.s.pilot.state in ("접근", "착지"):
-            self.s.tick(ZERO)
+            self._fly(ZERO)
+
+    def _fly(self, act, extra=None):
+        """20ms 난다."""
+        s = self.s
+        if s.catch_on:
+            s.ask_arm(extra)
+        s.think(act)
+        for _ in range(POLICY_EVERY):
+            if not s.done:
+                s.tick()
+        s.sense()
 
     def view(self):
         """[드론이 아는 관측, 채점용 진짜 상태]. 앞으로의 패드 궤적까지 알면 채점이 정확해져 학습이 빨라진다."""
@@ -57,16 +69,11 @@ class Env:
     def step(self, a):
         s, a = self.s, np.clip(a, -1, 1)
         u = LIMIT[:len(a)] * a
-        if self.joint:
-            s.ask_arm(u[3:])
-        for _ in range(POLICY_EVERY):
-            if s.done or s.pilot.state == "착지":
-                break
-            s.tick(u[:3])
+        self._fly(u[:3], u[3:] if self.joint else None)
         self._skip()
         r = -.001 - .002 * float(a @ a)
         if not s.done:
-            phi = self._potential(); r -= .2 * (1 - min(s.R[2, 2], 1.))      # 많이 기울수록 감점
+            phi = self._potential(); r -= .2 * (1 - min(s.up[2], 1.))      # 많이 기울수록 감점
             r += GAMMA * phi - self.phi; self.phi = phi
             return self.view(), r, False, None
         r -= self.phi

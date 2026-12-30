@@ -18,7 +18,7 @@ import mujoco
 import numpy as np
 import hardware as AF
 from arm import HOME, Arm, Catch, Motion
-from drone import GRAVITY, PC_DT, Flight, Pilot, SelfFilter, Vision
+from drone import GRAVITY, KV, PC_DT, Flight, Pilot, SelfFilter, Vision
 from scene import PAD_HALF, build
 
 from hardware import CAM_DT, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
@@ -120,7 +120,12 @@ class Sim:
     def think(self, act=None):
         """PC, 50Hz: 착륙 판단과 비행 제어. 자세와 추력 명령을 Wi-Fi로 보낸다. act는 더할 보정값 [수평 가속도 x, y, 하강 속도]."""
         k, t, rng = self.pilot, self.d.time, self.rng
-        acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), act) if self.me.ready else np.zeros(3)
+        if not self.me.ready:
+            acc = np.zeros(3)
+        elif t - k.last_seen > k.LOST and k.state != "착지" and k.drop is None:      # 보이지 않는 채로 날아가 버리지 않게 한다
+            acc = KV * ([0, 0, -k.FALL] - self.v) - self.me.b
+        else:
+            acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), self.me.b[2], act)
         f = np.zeros(3) if acc is None else self.fly.aim(acc, k.tilt)
         self.u = f / self.fly.mass - GRAVITY
         late = self.wifi_late + rng.uniform(0, AF.WIFI_JIT)
@@ -240,10 +245,11 @@ _sims = {}
 def run(motion="static", speed=.1, seed=0, link=True, view=False, tmax=20., wind=AF.GUST, fast=False, policy=None, catch=False, frame=AF.AIRFRAME):
     """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로, catch=True면 팔이 착지를 돕는다.
 
-    frame에 "random"을 주면 seed마다 다른 기체로 난다.
+    frame에는 hardware.Airframe이나 이름("litewing", "flix")을 준다. "random"이면 seed마다 다른 기체로 난다.
     """
     if frame == "random":
         frame = AF.random_airframe(np.random.default_rng([seed, 2])); _sims.clear()
+    frame = AF.DRONES.get(frame, frame)
     key = (link, wind, tmax, fast, catch, frame)
     s = _sims.get(key) or _sims.setdefault(key, Sim(link, wind, tmax, fast=fast, catch=catch, frame=frame))   # 장면을 한 번만 만든다
     s.reset(motion, speed, seed)
@@ -295,10 +301,10 @@ if __name__ == "__main__":
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용(빠름)")
     a.add_argument("--catch", action="store_true", help="드론이 낮게 내려오면 팔이 패드를 조금 움직여 받아 준다")
     a.add_argument("--policy", help="학습한 보정값 파일(.npz)")
-    a.add_argument("--any-drone", action="store_true", help="seed마다 크기, 무게, 힘이 다른 기체로 난다")
+    a.add_argument("--drone", choices=[*AF.DRONES, "random"], default="litewing", help="기체. random은 seed마다 크기, 무게, 힘이 다르다")
     a.add_argument("--video"); a.add_argument("--view", action="store_true")
     o = a.parse_args()
-    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch, **({"frame": "random"} if o.any_drone else {}))
+    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone)
     if o.trials:
         rs = trials(o.trials, o.jobs, **kw)
         for r in rs:
@@ -312,5 +318,5 @@ if __name__ == "__main__":
         r = run(seed=o.seed, view=o.view, **kw); log = r.pop("log")
         if o.video:
             from render_video import save
-            save(o.video, [dict(log=log, motion=o.motion, speed=o.speed)])
+            save(o.video, [dict(log=log, motion=o.motion, speed=o.speed, drone=o.drone)])
         print("성공" if r["ok"] else "실패", r)

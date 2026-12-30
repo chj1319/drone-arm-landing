@@ -28,11 +28,11 @@ if __name__ == "__main__":
     a.add_argument("--only", help="쉼표로 구분한 조건만. 예: random0.3,circle0.2")
     a.add_argument("--catch", action="store_true", help="팔이 착지를 돕는다")
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용")
-    a.add_argument("--any-drone", action="store_true", help="seed마다 크기, 무게, 힘이 다른 기체로 난다")
+    a.add_argument("--drone", choices=[*sim.AF.DRONES, "random"], default="litewing", help="기체. random은 seed마다 크기, 무게, 힘이 다르다")
     o = a.parse_args()
     cases = [(m, s, l) for l, cs in ((True, LINK), (False, () if o.policy else NO_LINK)) for m, s in cs
              if not o.only or f"{m}{s}" in o.only.split(",")]
-    todo = [dict(motion=m, speed=s, link=l, seed=o.seed + k, fast=o.fast, policy=o.policy, catch=o.catch, **({"frame": "random"} if o.any_drone else {})) for m, s, l in cases for k in range(o.n)]
+    todo = [dict(motion=m, speed=s, link=l, seed=o.seed + k, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone) for m, s, l in cases for k in range(o.n)]
     with get_context("spawn").Pool(o.jobs) as p:
         res = []
         for r in p.imap(job, todo):
