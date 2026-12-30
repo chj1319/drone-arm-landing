@@ -56,7 +56,7 @@ class Catch:
     """
     RANGE = np.array([.12, .12, .05])      # 궤적에서 벗어날 수 있는 거리 [m]
     SPEED, ACC = 1., 8.                    # 벗어나는 속도 [m/s], 가속도 [m/s^2]
-    LOW, HIGH = .8, 1.2                    # 드론이 LOW 아래로 내려오면 돕기 시작하고, HIGH 위로 올라가면 그만둔다 [m]
+    LOW, HIGH = 1.6, 2.                    # 드론이 LOW 아래로 내려오면(패드 위에서 자리를 잡을 때부터) 돕고, HIGH 위로 올라가면 그만둔다 [m]
     SHRINK, RAMP = .6, 1.                  # 궤적을 줄이는 비율, 다 줄이는 데 걸리는 시간 [s]
 
     def __init__(self):

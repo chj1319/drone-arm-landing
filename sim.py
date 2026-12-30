@@ -16,14 +16,27 @@ if sys.platform.startswith("linux") and "DISPLAY" not in os.environ:
     os.environ.setdefault("MUJOCO_GL", "egl")
 import mujoco
 import numpy as np
+import airframe as AF
 from arm import HOME, Arm, Catch, Motion
 from drone import Flight, Pilot, Vision
-from scene import IMG_H, IMG_W, LEG_Z, PAD_HALF, build
+from scene import IMG_H, IMG_W, PAD_HALF, build
 
 CAM_DT, CAM_DELAY = .05, .05     # 카메라 20Hz, 영상 처리 지연 50ms
 LINK_DT, LINK_DELAY = .02, .02   # 팔 -> 드론 통신 50Hz, 지연 20ms
 POLICY_EVERY = 10                # 학습한 보정값은 50Hz로 갱신
-MOTOR_LAG = .03                  # 모터 추력이 명령을 따라가는 시간 상수 [s]
+SETTLE = .06                     # 다리 두 개가 이만큼 계속 닿아 있으면 내려앉은 것으로 보고 모터를 끈다 [s]
+
+# 합격 기준. 전부 만족해야 성공이다
+MAX_OFF, MAX_SLIP = .15, .05     # 패드 중심 오차, 닿은 뒤 밀린 거리 [m]
+MAX_SINK, MAX_SIDE = .5, .3      # 닿을 때 패드와의 속도 차: 위아래, 옆 [m/s]
+MAX_TILT = 10.                   # 닿을 때 기울기 [도]
+
+
+def rotvec(e):
+    """작은 회전 벡터 -> 회전 행렬."""
+    q, R = np.zeros(4), np.zeros(9)
+    mujoco.mju_axisAngle2Quat(q, e / max(np.linalg.norm(e), 1e-9), np.linalg.norm(e)); mujoco.mju_quat2Mat(R, q)
+    return R.reshape(3, 3)
 
 
 class Sim:
@@ -31,15 +44,17 @@ class Sim:
 
     fast=True면 카메라 화면을 그리지 않고, 실제 인식기에서 잰 만큼 오차를 섞은 패드 위치를 드론에 준다(학습용).
     """
-    def __init__(self, link=True, wind=.3, tmax=20., hold=4., fast=False, catch=False):
+    def __init__(self, link=True, wind=.3, tmax=20., hold=4., fast=False, catch=False, frame=AF.AIRFRAME):
+        self.f = frame
         self.catch_on = catch               # 팔이 착지를 도울지
         self.link, self.wind, self.tmax, self.hold, self.fast = link, wind, tmax, hold, fast
-        self.m = m = build(); self.d = mujoco.MjData(m)
+        self.m = m = build(frame); self.d = mujoco.MjData(m)
         self.dt, self.bid = m.opt.timestep, m.body("uav_x2").id
         j = m.joint(m.body_jntadr[self.bid])
         self.q0, self.v0 = j.qposadr[0], j.dofadr[0]
+        self.rotors = [m.site(f"uav_thrust{i+1}").id for i in range(4)]
         self.legs = {m.geom(f"uav_leg{i}").id for i in range(4)}; self.padg = m.geom("pad").id
-        self.fly, self.eye, self.cam = Flight(m), Vision(), None
+        self.fly, self.eye, self.cam = Flight(m, frame), Vision(frame.cam), None
 
     def reset(self, motion="static", speed=.3, seed=0):
         rng = self.rng = np.random.default_rng(seed)
@@ -50,20 +65,27 @@ class Sim:
         ang, r = rng.uniform(-np.pi, np.pi), rng.uniform(1.5, 2.5)
         d.qpos[q0:q0+7] = [r*np.cos(ang) + .5, r*np.sin(ang), rng.uniform(1.8, 2.6), 1, 0, 0, 0]
         mujoco.mj_forward(m, d)
-        self.pilot = Pilot(self.link)
+        self.pilot = Pilot(self.link, self.f)
         self.bias = np.r_[rng.uniform(-.3, .3, 2), rng.uniform(-.15, .15)]   # 드론 자기 위치의 치우침(GPS 오차 흉내)
+        # 이번 비행에서 기체 설정과 실제가 다른 정도. 드론은 모른다
+        self.power = rng.uniform(1 - AF.THRUST_ERR, 1 + AF.THRUST_ERR) * rng.uniform(1 - AF.MOTOR_ERR, 1 + AF.MOTOR_ERR, 4)
+        self.lag = self.f.motor_lag * rng.uniform(*AF.LAG_ERR)
+        self.tip = rotvec(np.radians(rng.uniform(-1, 1, 3) * [AF.TILT_ERR, AF.TILT_ERR, AF.YAW_ERR]))
+        a, w = rng.uniform(-np.pi, np.pi), AF.WIND * np.sqrt(rng.uniform())
+        self.breeze = np.array([w * np.cos(a), w * np.sin(a), 0.])
         self.gust, self.mail, self.frames, self.log, self.verr = np.zeros(3), [], [], [], []
         self.thrust = np.full(4, self.fly.mass * 9.81 / 4)
-        self.n, self.t_land, self.land, self.crashed, self.done = 0, None, {}, False, False
+        self.t_two, self.on, self.rel_v, self.hit, self.spot = None, False, np.zeros(3), np.zeros(3), np.zeros(2)
+        self.n, self.t_land, self.crashed, self.done = 0, None, False, False
         self.catch, self.arm_info, self.calls, self.call = Catch(), np.zeros(9), [], None
-        self.low = False
+        self.low, self.lean = False, 0.
         self.p = d.xpos[self.bid] + self.bias
-        self.v, self.R = np.zeros(3), np.eye(3)
+        self.v, self.R = np.zeros(3), self.tip.copy()
 
     def look(self):
         """드론 카메라가 잰 패드 위치(몸체 좌표). 못 찾으면 None."""
         if self.fast:
-            return self.eye.imitate(self.d.xpos[self.bid], self.R, self.d.site_xpos[self.arm.site],
+            return self.eye.imitate(self.d.xpos[self.bid], self.d.xmat[self.bid].reshape(3, 3), self.d.site_xpos[self.arm.site],
                                     self.d.site_xmat[self.arm.site].reshape(3, 3), self.eye_rng)
         if self.cam is None:
             self.cam = mujoco.Renderer(self.m, IMG_H, IMG_W)
@@ -91,7 +113,7 @@ class Sim:
         """드론 -> 팔: 낮게 내려왔으니 도와 달라는 요청과, 추가로 바라는 패드 속도(20ms 뒤 도착)."""
         k = self.pilot
         gap = self.p - k.kf.x[0]
-        self.low = k.state in ("정렬", "하강") and gap[2] + LEG_Z < (Catch.HIGH if self.low else Catch.LOW)
+        self.low = k.state in ("정렬", "하강") and gap[2] - self.f.leg < (Catch.HIGH if self.low else Catch.LOW)
         self.calls.append((self.d.time + LINK_DELAY, (np.zeros(3) if extra is None else extra) if self.low else None))
 
     def hear_arm(self):
@@ -100,13 +122,35 @@ class Sim:
         self.arm_info = np.r_[self.catch.o / Catch.RANGE, self.catch.v / Catch.SPEED, self.path(self.d.time, self.t_land)[1] / .7]
         return old
 
+    def feel(self, pad, true_R):
+        """다리가 패드에 닿았는지 보고, 닿는 순간의 속도 차와 기울기를 기록한다. 튕겼다가 다시 닿으면 더 나쁜 쪽을 남긴다."""
+        d, t = self.d, self.d.time
+        legs = {a if b == self.padg else b for a, b in d.contact.geom.tolist() if self.padg in (a, b)} & self.legs if d.ncon else ()
+        if legs and not self.on:            # rel_v는 부딪히기 직전 단계에서 잰 값이다
+            tilt = np.degrees(np.arccos(np.clip(true_R[2, 2], -1, 1)))
+            self.hit = np.maximum(self.hit, [abs(self.rel_v[2]), np.hypot(*self.rel_v[:2]), tilt])
+            if self.t_land is None:
+                self.spot = (d.xpos[self.bid] - pad)[:2]
+        self.on = bool(legs)
+        self.rel_v = d.qvel[self.v0:self.v0+3] - self.arm.report()[1]
+        self.t_two = (t if self.t_two is None else self.t_two) if len(legs) >= 2 else None
+        return self.on, self.t_two is not None and t - self.t_two > SETTLE - 1e-6
+
+    def lift(self, true_R, pad):
+        """모터마다 실제로 나오는 추력. 프로펠러가 패드 위에 가까이 있을수록 커진다(지면 효과)."""
+        r, x = self.f.rotor, self.d.site_xpos[self.rotors] - pad
+        over = np.clip((PAD_HALF + r - np.abs(x[:, :2])) / (2 * r), 0, 1).prod(axis=1) * (x[:, 2] > 0)     # 패드 위에 걸친 비율
+        near = r / (4 * np.maximum(x[:, 2], .5 * r))
+        return self.thrust * self.power * (1 + AF.GROUND * over * near**2)
+
     def tick(self, act=None):
         """물리 한 단계. act는 착륙 판단에 더할 보정값 [수평 가속도 x, y, 하강 속도]."""
         d, dt, rng, pilot, bid, v0, n = self.d, self.dt, self.rng, self.pilot, self.bid, self.v0, self.n
         t = d.time
         if n % 5 == 0:                      # 팔 100Hz
             self.move_arm(t, 5 * dt)
-        R = self.R = d.xmat[bid].reshape(3, 3).copy()
+        true_R = d.xmat[bid].reshape(3, 3).copy()
+        R = self.R = self.tip @ true_R      # 드론이 아는 자세에는 치우침이 있다
         p = self.p = d.xpos[bid] + self.bias + rng.normal(0, .01, 3)
         v = self.v = d.qvel[v0:v0+3] + rng.normal(0, .03, 3)
         om = d.qvel[v0+3:v0+6] + rng.normal(0, .01, 3)
@@ -126,7 +170,7 @@ class Sim:
         if n % int(CAM_DT / dt) == 0 and pilot.state != "착지":
             rel = self.look()
             if rel is not None:
-                self.verr.append(np.linalg.norm(d.xpos[bid] + R @ rel - pad_true))
+                self.verr.append(np.linalg.norm(d.xpos[bid] + true_R @ rel - pad_true))
                 self.frames.append((t + CAM_DELAY, p + R @ rel, abs(rel[2])))
         while self.frames and self.frames[0][0] <= t:
             _, z, dist = self.frames.pop(0)
@@ -135,20 +179,18 @@ class Sim:
             pilot.kf.see_position(z, CAM_DELAY, .01 + .02 * dist)
             pilot.last_seen = t
 
-        touching = d.ncon > 1 and sum((a in self.legs and b == self.padg) or (b in self.legs and a == self.padg)
-                                      for a, b in {tuple(g) for g in d.contact.geom.tolist()}) >= 2
-        acc = pilot.step(t, dt, p, v, touching, act)
-        cmd = np.zeros(4) if acc is None else self.fly(acc, R, om)
-        self.thrust += (cmd - self.thrust) * dt / MOTOR_LAG
-        d.ctrl[self.fly.act] = self.thrust
+        touching, settled = self.feel(pad_true, true_R)
+        acc = pilot.step(t, dt, p, v, float(np.degrees(np.arccos(min(R[2, 2], 1.)))), touching, settled, act)
+        cmd = np.zeros(4) if acc is None else self.fly(acc, R, om, pilot.tilt)
+        self.thrust += (cmd - self.thrust) * dt / self.lag
+        d.ctrl[self.fly.act] = self.lift(true_R, pad_true)
         self.gust += -self.gust * dt / 1.0 + self.wind * np.sqrt(2 * dt / 1.0) * rng.normal(size=3)
-        d.xfrc_applied[bid, :3] = self.gust
+        d.xfrc_applied[bid, :3] = self.gust + self.breeze
+        if d.xpos[bid][2] - pad_true[2] < 1.5:
+            self.lean = max(self.lean, float(np.degrees(np.arccos(min(true_R[2, 2], 1.)))))
 
         if pilot.state == "착지" and self.t_land is None:
             self.t_land = t
-            self.land = dict(tilt=float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1)))),
-                             impact=float(np.linalg.norm(d.qvel[v0:v0+3] - self.arm.report()[1])),
-                             off=float(np.linalg.norm((d.xpos[bid] - pad_true)[:2])))
         mujoco.mj_step(self.m, d)
         self.n += 1
         if d.xpos[bid][2] < .3 or d.xmat[bid][8] < .3:
@@ -161,9 +203,12 @@ class Sim:
     def result(self):
         rel = self.d.xpos[self.bid] - self.d.site_xpos[self.arm.site]
         off = float(np.linalg.norm(rel[:2]))
-        ok = bool(self.t_land is not None and not self.crashed and off < .15 and abs(rel[2] + LEG_Z) < .03)
-        return dict(ok=ok, t=self.t_land, offset=off, slip=abs(off - self.land["off"]) if self.land else None,
-                    impact=self.land.get("impact"), tilt=self.land.get("tilt"), aborts=self.pilot.aborts,
+        stay = bool(self.t_land is not None and not self.crashed and off < MAX_OFF and abs(rel[2] - self.f.leg) < .03)
+        sink, side, tilt = map(float, self.hit)
+        slip = float(np.linalg.norm(rel[:2] - self.spot))
+        why = [k for k, bad in (("세게 닿음", sink > MAX_SINK), ("옆으로 밀리며 닿음", side > MAX_SIDE), ("기울어 닿음", tilt > MAX_TILT), ("미끄러짐", slip > MAX_SLIP)) if bad]
+        why = why if stay else ["추락" if self.crashed else "시간 초과" if self.t_land is None else "중심에서 벗어남"]
+        return dict(ok=stay and not why, stay=stay, why=why, t=self.t_land, offset=off, slip=slip, sink=sink, side=side, tilt=tilt, lean=self.lean, aborts=self.pilot.aborts,
                     late=self.pilot.late, crashed=self.crashed,
                     vision_err=float(np.median(self.verr)) if self.verr else None, log=self.log, state=self.pilot.state)
 
@@ -175,10 +220,15 @@ class Sim:
 _sims = {}
 
 
-def run(motion="static", speed=.3, seed=0, link=True, view=False, tmax=20., wind=.3, fast=False, policy=None, catch=False):
-    """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로, catch=True면 팔이 착지를 돕는다."""
-    key = (link, wind, tmax, fast, catch)
-    s = _sims.get(key) or _sims.setdefault(key, Sim(link, wind, tmax, fast=fast, catch=catch))   # 장면을 한 번만 만든다
+def run(motion="static", speed=.3, seed=0, link=True, view=False, tmax=20., wind=.3, fast=False, policy=None, catch=False, frame=AF.AIRFRAME):
+    """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로, catch=True면 팔이 착지를 돕는다.
+
+    frame에 "random"을 주면 seed마다 다른 기체로 난다.
+    """
+    if frame == "random":
+        frame = AF.random_airframe(np.random.default_rng([seed, 2])); _sims.clear()
+    key = (link, wind, tmax, fast, catch, frame)
+    s = _sims.get(key) or _sims.setdefault(key, Sim(link, wind, tmax, fast=fast, catch=catch, frame=frame))   # 장면을 한 번만 만든다
     s.reset(motion, speed, seed)
     brain = None
     if policy:
@@ -227,9 +277,10 @@ if __name__ == "__main__":
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용(빠름)")
     a.add_argument("--catch", action="store_true", help="드론이 낮게 내려오면 팔이 패드를 조금 움직여 받아 준다")
     a.add_argument("--policy", help="학습한 보정값 파일(.npz)")
+    a.add_argument("--any-drone", action="store_true", help="seed마다 크기, 무게, 힘이 다른 기체로 난다")
     a.add_argument("--video"); a.add_argument("--view", action="store_true")
     o = a.parse_args()
-    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch)
+    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch, **({"frame": "random"} if o.any_drone else {}))
     if o.trials:
         rs = trials(o.trials, o.jobs, **kw)
         for r in rs:

@@ -7,10 +7,13 @@ import argparse
 import os
 from multiprocessing import get_context
 import numpy as np
+from airframe import AIRFRAME, random_airframe
 from policy import LIMIT, Policy, observe
 from sim import POLICY_EVERY, Sim
 
 CASES = [("static", 0.), ("circle", .5), ("circle", .7), ("random", .5), ("random", .7), ("random", 1.)]
+
+FRAMES = [AIRFRAME, *(random_airframe(np.random.default_rng(i)) for i in range(3))]       # 잡음 없는 비교에서는 여러 기체로 확인한다
 
 
 class Quiet:
@@ -27,19 +30,22 @@ class OnTime(list):
 
 def cpu_flight(job):
     """잡음 없는 CPU 비행 한 번. 시작 조건과 단계별 기록을 돌려준다."""
-    kind, speed, seed, policy = job
-    s = Sim(fast=True); s.reset(kind, speed, seed)
+    kind, speed, seed, policy, catch = job
+    s = Sim(fast=True, catch=catch, frame=FRAMES[seed % len(FRAMES)]); s.reset(kind, speed, seed)
     s.rng, s.eye_rng = Quiet(s.rng), Quiet(s.eye_rng)
-    s.mail, s.frames = OnTime(), OnTime()
+    s.mail, s.frames, s.calls = OnTime(), OnTime(), OnTime()
     a = s.path
-    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), bias=s.bias, start=s.d.qpos[s.q0:s.q0+3].copy())
+    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), bias=s.bias, start=s.d.qpos[s.q0:s.q0+3].copy(),
+                 power=s.power, lag=s.lag, tip=s.tip, breeze=s.breeze)
     brain, act, X, PAD, ST, OB = policy and Policy(policy), None, [], [], [], []
     names = ["접근", "정렬", "하강", "착지"]
     while not s.done:
         if s.n % POLICY_EVERY == 0:
-            OB.append(observe(s))
+            OB.append(observe(s, brain.joint if brain else False)); extra = None
             if brain:
-                act = brain(OB[-1])
+                out = brain(OB[-1]); act, extra = out[:3], out[3:] if brain.joint else None
+            if catch:
+                s.ask_arm(extra)
         s.tick(act)
         X.append(s.d.xpos[s.bid].copy()); PAD.append(s.d.site_xpos[s.arm.site].copy()); ST.append(names.index(s.pilot.state))
     r = s.result(); r.pop("log")
@@ -48,16 +54,19 @@ def cpu_flight(job):
 
 def cpu_result(job):
     import sim
-    kind, speed, seed, policy = job
-    r = sim.run(motion=kind, speed=speed, seed=seed, fast=True, policy=policy); r.pop("log")
+    kind, speed, seed, policy, catch = job
+    r = sim.run(motion=kind, speed=speed, seed=seed, fast=True, policy=policy, catch=catch); r.pop("log")
     return r
 
 
 def torch_policy(path, device):
     import torch
     W1, b1, W2, b2, W3, b3 = (torch.tensor(w, dtype=torch.float32, device=device) for w in Policy(path).w)
-    lim = torch.tensor(LIMIT, dtype=torch.float32, device=device)
-    return lambda x: lim * (((x @ W1.T + b1).tanh() @ W2.T + b2).tanh() @ W3.T + b3).clamp(-1, 1)
+    n = len(b3); lim = torch.tensor(LIMIT[:n], dtype=torch.float32, device=device)
+    def go(x):
+        u = lim * (((x[:, :W1.shape[1]] @ W1.T + b1).tanh() @ W2.T + b2).tanh() @ W3.T + b3).clamp(-1, 1)
+        return torch.nn.functional.pad(u, (0, 6 - n))
+    return go
 
 
 def load(g, starts):
@@ -67,18 +76,18 @@ def load(g, starts):
     s, q, x = g.S.numpy(), g.d.qpos.numpy(), g.d.xpos.numpy()
     for i, a in enumerate(starts):
         s["kind"][i], s["speed"][i] = gpu_sim.KINDS.index(a["kind"]), a["speed"]
-        for k in ("c", "ph", "w", "bias"):
+        for k in ("c", "ph", "w", "bias", "power", "lag", "tip", "breeze"):
             s[k][i] = a[k]
         s["p"][i] = a["start"] + a["bias"]
         q[i, g.cpu.q0:g.cpu.q0+3] = x[i, g.cpu.bid] = a["start"]
     g.S.assign(s); g.d.qpos.assign(q); g.d.xpos.assign(x); g._observe()
 
 
-def compare(policy, pool, seeds):
+def compare(policy, pool, seeds, catch):
     import gpu_sim
-    jobs = [(k, v, s, policy) for k, v in CASES for s in range(seeds)]
+    jobs = [(k, v, s, policy, catch) for k, v in CASES for s in range(seeds)]
     cpu = pool.map(cpu_flight, jobs, chunksize=1)
-    g = gpu_sim.GpuSim(len(jobs), noise=0., use_act=bool(policy))
+    g = gpu_sim.GpuSim(len(jobs), noise=0., use_act=bool(policy), catch=catch, frames=[FRAMES[j[2] % len(FRAMES)] for j in jobs])
     load(g, [c[0] for c in cpu])
     brain = policy and torch_policy(policy, g.obs.device)
     n = max(len(c[1]) for c in cpu); X, PAD, ST, OB = [], [], [], []
@@ -99,7 +108,7 @@ def compare(policy, pool, seeds):
             e = min(*land, len(cx))
             err = np.linalg.norm(X[:e, i] - cx[:e], axis=1)
             d1.append(err[:500].max()); dm.append(err.max()); dp.append(np.abs(PAD[:e, i] - cp[:e]).max())
-            k = min(e // POLICY_EVERY, len(co)); do.append(np.abs(OB[:k, i] - co[:k]).max())
+            k = min(e // POLICY_EVERY, len(co)); do.append(np.abs(OB[:k, i, :co.shape[1]] - co[:k]).max())
             ta, tb = r["t"], end["t_land"][i]
             if ta is not None and tb >= 0: dt.append(abs(ta - tb))
             a += r["ok"]; b += end["ok"][i]; same += bool(r["ok"]) == bool(end["ok"][i])
@@ -107,9 +116,9 @@ def compare(policy, pool, seeds):
               f"  {max(dp)*1000:7.3f}mm  {max(do):.4f}  {np.median(dt) if dt else np.nan:.3f}s  {same}/{seeds}")
 
 
-def gpu_results(kind, speed, policy, n, seed=1):
+def gpu_results(kind, speed, policy, n, seed=1, catch=False, frames=None):
     import gpu_sim
-    g = gpu_sim.GpuSim(n, seed=seed, use_act=bool(policy))
+    g = gpu_sim.GpuSim(n, seed=seed, use_act=bool(policy), catch=catch, frames=frames)
     g.reset(kind, speed)
     brain = policy and torch_policy(policy, g.obs.device)
     for i in range(1250):
@@ -121,10 +130,14 @@ def gpu_results(kind, speed, policy, n, seed=1):
     return g.states()
 
 
-def stats(policy, pool, trials, nworld):
-    jobs = [(k, v, s, policy) for k, v in CASES for s in range(trials)]
+def ok_hit(g, w, i):
+    return g["hit"][w, i].mean() if w.any() else np.nan
+
+
+def stats(policy, pool, trials, nworld, catch):
+    jobs = [(k, v, s, policy, catch) for k, v in CASES for s in range(trials)]
     cpu = pool.map_async(cpu_result, jobs, chunksize=1)
-    gpu = [gpu_results(k, v, policy, nworld) for k, v in CASES]
+    gpu = [gpu_results(k, v, policy, nworld, catch=catch) for k, v in CASES]
     cpu = cpu.get()
     print(f"\n[{'학습한 보정값' if policy else '기존 제어기'}] 잡음 켜고 성공률(CPU {trials}번, GPU {nworld}번)")
     print("움직임   속도   성공률 CPU / GPU     차이/표준오차   착지 시각      충돌속도      중심 오차      기울기       추락")
@@ -135,8 +148,8 @@ def stats(policy, pool, trials, nworld):
         p = (len(ok) + w.sum()) / (trials + nworld); se = np.sqrt(max(p * (1 - p), 1e-9) * (1 / trials + 1 / nworld))
         f = lambda key: np.mean([r[key] for r in ok]) if ok else np.nan
         h = lambda key: g[key][w].mean() if w.any() else np.nan
-        print(f"{k:7s} {v:4.1f}   {a*100:5.1f}% / {b*100:5.1f}%   {(b-a)/se:+5.1f}      {f('t'):5.2f}/{h('t_land'):5.2f}s  {f('impact'):.2f}/{h('impact'):.2f}m/s"
-              f"  {f('offset')*100:4.1f}/{h('off')*100:4.1f}cm  {f('tilt'):4.1f}/{h('tilt'):4.1f}도  {np.mean([r['crashed'] for r in c])*100:4.1f}/{(g['crashed']==1).mean()*100:4.1f}%")
+        print(f"{k:7s} {v:4.1f}   {a*100:5.1f}% / {b*100:5.1f}%   {(b-a)/se:+5.1f}      {f('t'):5.2f}/{h('t_land'):5.2f}s  {f('sink'):.2f}/{ok_hit(g, w, 0):.2f}m/s"
+              f"  {f('offset')*100:4.1f}/{h('off')*100:4.1f}cm  {f('tilt'):4.1f}/{ok_hit(g, w, 2):4.1f}도  {np.mean([r['crashed'] for r in c])*100:4.1f}/{(g['crashed']==1).mean()*100:4.1f}%")
 
 
 if __name__ == "__main__":
@@ -144,9 +157,10 @@ if __name__ == "__main__":
     a.add_argument("--stats", type=int, metavar="N", help="잡음을 켠 성공률 비교. CPU 시험 횟수")
     a.add_argument("--nworld", type=int, default=2048)
     a.add_argument("--seeds", type=int, default=4, help="잡음 없는 비교에서 조건마다 비행 수")
-    a.add_argument("--policy", default="policy.npz")
+    a.add_argument("--policy", help="학습한 보정값 파일. 안 주면 기존 제어기")
+    a.add_argument("--catch", action="store_true", help="팔이 돕는 조건")
     a.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     o = a.parse_args()
     with get_context("spawn").Pool(o.jobs) as pool:
-        for p in (None, o.policy):
-            stats(p, pool, o.stats, o.nworld) if o.stats else compare(p, pool, o.seeds)
+        for p in ((o.policy,) if o.policy else (None,)):
+            stats(p, pool, o.stats, o.nworld, o.catch) if o.stats else compare(p, pool, o.seeds, o.catch)

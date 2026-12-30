@@ -11,7 +11,8 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from drone import Vision
-from scene import IMG_H, IMG_W, LEG_Z, build
+from airframe import AIRFRAME
+from scene import IMG_H, IMG_W, build
 
 W, H, FPS = 1920, 1080, 30
 FONTS = ["/usr/share/fonts/truetype/nanum/NanumSquareB.ttf", "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
@@ -89,7 +90,7 @@ def hud(img, pip, x, scene, slow):
         lay.paste(Image.fromarray(cv2.resize(pip, (pw, ph), interpolation=cv2.INTER_AREA)), (x0, y0), mask)
         d.text((x0 + 8, y0 + ph + 12), "드론 카메라", INK, f2)
     rel = x["drone"] - x["pad"]
-    off, high = np.linalg.norm(rel[:2]) * 100, max(rel[2] + LEG_Z, 0) * 100
+    off, high = np.linalg.norm(rel[:2]) * 100, max(rel[2] - AIRFRAME.leg, 0) * 100
     d.rounded_rectangle((48, H - 158, 48 + 470, H - 48), 18, fill=white)
     for i, (lab, val, c) in enumerate((("패드 중심에서", off, BLUE), ("패드 위 높이", high, INK))):
         cx = 80 + i * 225

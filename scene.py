@@ -3,12 +3,11 @@ import os
 import cv2
 import mujoco
 import numpy as np
+from airframe import AIRFRAME
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAD_HALF = 0.34            # 패드 한 변의 절반 [m]
 RIM = 0.035                # 패드 테두리 띠의 폭 [m]
-LEG_Z = -0.10              # 드론 몸체 원점에서 착륙 다리 끝까지 [m]
-CAM_Z = -0.02              # 드론 몸체 원점에서 카메라까지 [m]
 IMG_W, IMG_H, FOVY = 640, 480, 90.0
 
 # 마커 id -> (중심 x, 중심 y, 한 변). 멀리서는 큰 것 4개, 가까이서는 가운데 작은 것을 본다.
@@ -41,7 +40,32 @@ def pad_image(px=1200):
     return rgb
 
 
-def build():
+def fit(drone, f):
+    """X2 모델의 치수와 무게를 기체 설정 f에 맞춘다."""
+    k, b = f.scale, drone.body("x2")
+    for mesh in drone.meshes:
+        mesh.scale = np.full(3, .01 * k)
+    for g in b.geoms:
+        g.pos, g.size = np.array(g.pos) * k, np.array(g.size) * k
+    for i, (sx, sy) in enumerate(((-1, -1), (-1, 1), (1, 1), (1, -1))):
+        p = [sx * f.motor_x, sy * f.motor_y, f.motor_z[sx > 0]]
+        drone.geom(f"rotor{i+1}").pos = drone.site(f"thrust{i+1}").pos = p
+        drone.geom(f"rotor{i+1}").size = [f.rotor, f.rotor, .01 * k]
+        a = drone.actuator(f"thrust{i+1}")
+        a.gear = [0, 0, 1, 0, 0, f.yaw * (-1, 1, -1, 1)[i]]
+        a.ctrlrange = [0, 2 * f.thrust]      # 모터 한계는 Flight가 지킨다. 여기서는 지면 효과로 더해지는 힘까지 받는다
+    r = .008 * k
+    for i, (x, y) in enumerate([(1, 1), (1, -1), (-1, 1), (-1, -1)]):
+        x, y = x * f.leg_x, y * f.leg_y
+        b.add_geom(name=f"leg{i}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[x, y, .05 * k, x, y, r - f.leg],
+                   size=[r, 0, 0], mass=.01, rgba=[.1, .1, .1, 1], friction=[1.0, .01, .001])
+    total = sum(g.mass for g in b.geoms if g.mass > 0)
+    for g in b.geoms:
+        if g.mass > 0:
+            g.mass *= f.mass / total
+
+
+def build(f=AIRFRAME):
     G = mujoco.mjtGeom
     s = mujoco.MjSpec.from_file(os.path.join(HERE, "models/universal_robots_ur5e/ur5e.xml"))
     drone = mujoco.MjSpec.from_file(os.path.join(HERE, "models/skydio_x2/x2.xml"))
@@ -92,9 +116,7 @@ def build():
     pad.add_site(name="pad_top", pos=[0, 0, .05])
 
     b = drone.body("x2")
-    for i, (x, y) in enumerate([(.13, .14), (.13, -.14), (-.13, .14), (-.13, -.14)]):
-        b.add_geom(name=f"leg{i}", type=G.mjGEOM_CAPSULE, fromto=[x, y, .05, x, y, LEG_Z + .008],
-                   size=[.008, 0, 0], mass=.01, rgba=[.1, .1, .1, 1], friction=[1.0, .01, .001])
-    b.add_camera(name="down", pos=[0, 0, CAM_Z], quat=[1, 0, 0, 0], fovy=FOVY)
+    fit(drone, f)
+    b.add_camera(name="down", pos=[0, 0, -f.cam], quat=[1, 0, 0, 0], fovy=FOVY)
     s.attach(drone, prefix="uav_", frame=w.add_frame())
     return s.compile()

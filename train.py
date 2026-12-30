@@ -14,7 +14,6 @@ from multiprocessing import get_context
 os.environ.setdefault("OMP_NUM_THREADS", "1")      # 프로세스마다 스레드를 여러 개 쓰면 오히려 느리다
 import numpy as np
 from policy import LIMIT, OBS, OBS_ARM, Policy, observe
-from scene import LEG_Z
 from sim import POLICY_EVERY, Sim
 
 GAMMA, LAM = .995, .95
@@ -47,12 +46,12 @@ class Env:
         e = d.site_xpos[s.arm.site] - d.xpos[s.bid]
         now = d.qvel[s.v0:s.v0+3]
         ahead = np.concatenate([s.path(t + k)[1] for k in (0., .15, .3, .5, .8)])
-        return np.r_[observe(s, self.joint), np.clip(np.r_[e / .3, (ahead[:3] - now) / .5, s.gust / .5, ahead[3:] / .7], -5, 5)]
+        return np.r_[observe(s, self.joint), np.clip(np.r_[e / .3, (ahead[:3] - now) / .5, (s.gust + s.breeze) / .5, ahead[3:] / .7], -5, 5)]
 
     def _potential(self):
         """패드에 가까울수록 큰 값. 이 값의 변화를 보상에 더해 어느 쪽이 나은지 알려 준다."""
         e = self.s.d.xpos[self.s.bid] - self.s.d.site_xpos[self.s.arm.site]
-        return -min(np.linalg.norm(e[:2]), 1.) - .5 * np.clip(e[2] + LEG_Z, 0, 1.3)
+        return -min(np.linalg.norm(e[:2]), 1.) - .5 * np.clip(e[2] - self.s.f.leg, 0, 1.3)
 
     def step(self, a):
         s, a = self.s, np.clip(a, -1, 1)
