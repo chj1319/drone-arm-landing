@@ -8,28 +8,30 @@ import numpy as np
 import warp as wp
 wp.config.log_level = wp.LOG_WARNING               # 커널을 불러올 때마다 나오는 안내를 끈다
 import mujoco_warp as mjw
-import airframe as AF
+import hardware as H
 import drone as D
-from arm import HOME as HOME_, LAG as ARM_LAG_, Catch
+from arm import HOME as HOME_, LAG as ARM_LAG_, N, Catch
 from policy import LIMIT as LIMIT_, OBS, OBS_ARM
 from scene import IMG_H, IMG_W, PAD_HALF, build
+from hardware import L
 from sim import (CAM_DELAY, CAM_DT, LINK_DELAY, LINK_DT, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT, POLICY_EVERY,
                  SETTLE, Sim)
 
 wp.set_module_options({"enable_backward": False})      # 미분은 쓰지 않는다. 끄면 컴파일이 훨씬 빠르다
 DT = .002
 CAM_N, LINK_N = round(CAM_DT / DT), round(LINK_DT / DT)
-# 지연이 주기와 같아서, 새 값을 보낼 때 바로 앞의 값이 도착한다. 그래서 대기열 대신 한 칸만 둔다
-assert round(CAM_DELAY / DT) == CAM_N and round(LINK_DELAY / DT) == LINK_N
+# 지연이 주기의 1배(통신)와 2배(카메라)라서, 새 값을 보낼 때 앞의 값이 도착한다. 그래서 대기열 대신 한 칸, 두 칸만 둔다
+assert round(CAM_DELAY / DT) == 2 * CAM_N and round(LINK_DELAY / DT) == LINK_N
 KINDS = ["static", "line", "circle", "random"]
 APPROACH, ALIGN, DESCEND, LANDED = 0, 1, 2, 3     # drone.Pilot의 접근, 정렬, 하강, 착지
 CRITIC_EXTRA = 24                                 # 학습할 때 가치 함수에만 보여 주는 진짜 상태
 GAMMA = .995
 
-vec6 = wp.types.vector(length=6, dtype=float)
+vecq = wp.types.vector(length=N, dtype=float)
 vec_obs = wp.types.vector(length=OBS + OBS_ARM, dtype=float)
 vec_act = wp.types.vector(length=6, dtype=float)
-mat66 = wp.types.matrix(shape=(6, 6), dtype=float)
+matq = wp.types.matrix(shape=(5, 5), dtype=float)
+mat56 = wp.types.matrix(shape=(N, 6), dtype=float)
 mat43 = wp.types.matrix(shape=(4, 3), dtype=float)
 HOME = wp.vec3(*HOME_)
 P_ = D.Pilot
@@ -42,9 +44,14 @@ TILT, TILT_LOW, SAFE, SAFE_V, SAFE_TILT, SAFE_OFF = P_.TILT, P_.TILT_LOW, P_.SAF
 QUIT_V, QUIT_TILT, SINK, SINK_LOW = P_.QUIT_V, P_.QUIT_TILT, P_.SINK, P_.SINK_LOW
 REACH, C_SPEED, C_ACC, C_LOW, C_HIGH, SHRINK, RAMP = wp.vec3(*Catch.RANGE), Catch.SPEED, Catch.ACC, Catch.LOW, Catch.HIGH, Catch.SHRINK, Catch.RAMP
 SETTLE_N = round(SETTLE / DT)
-THRUST_ERR, MOTOR_ERR, LAG_LO, LAG_HI, TILT_ERR, YAW_ERR = AF.THRUST_ERR, AF.MOTOR_ERR, *AF.LAG_ERR, AF.TILT_ERR, AF.YAW_ERR
-BREEZE, GROUND, PAD = AF.WIND, AF.GROUND, PAD_HALF
-SNAP = 20.                                        # Pilot(link=True)의 PadFilter 값
+THRUST_ERR, MOTOR_ERR, LAG_LO, LAG_HI, TILT_ERR, YAW_ERR = H.THRUST_ERR, H.MOTOR_ERR, *H.LAG_ERR, H.TILT_ERR, H.YAW_ERR
+BREEZE, GROUND, PAD = H.WIND, H.GROUND, PAD_HALF
+HOLD_H = -.15 * L
+LOW, RATE_HI, RATE_LOW, CLIMB = P_.LOW, P_.RATE, P_.RATE_LOW, P_.CLIMB
+SWING, SPREAD, POS_BIAS = wp.vec3(*H.SWING), wp.vec3(*H.SPREAD), wp.vec3(*H.POS_BIAS)
+POS_NOISE, VEL_NOISE, Q_MAX, SERVO_KP = H.POS_NOISE, H.VEL_NOISE, H.SERVO_SPEED, H.SERVO_KP
+FLOOR_Z = float(HOME_[2]) - .16
+SNAP = 8.                                        # Pilot(link=True)의 PadFilter 값
 
 
 @wp.struct
@@ -54,12 +61,15 @@ class Const:
     body_R: wp.array(dtype=wp.mat33)
     axis: wp.array(dtype=wp.vec3)
     corners: wp.array(dtype=wp.vec3)
+    link_m: wp.array(dtype=float)
+    link_c: wp.array(dtype=wp.vec3)
     legs: wp.array(dtype=int)
     base_p: wp.vec3
     base_R: wp.mat33
     site_p: wp.vec3
     site_R: wp.mat33
-    q_home: vec6
+    q_home: vecq
+    c_home: vecq
     home_p: wp.vec3
     home_q: wp.quat
     rotors: wp.array(dtype=int)
@@ -79,7 +89,7 @@ class Const:
 
 @wp.struct
 class Frame:
-    """기체 하나의 설정(airframe.Airframe). 시뮬레이션마다 다를 수 있다."""
+    """기체 하나의 설정(hardware.Airframe). 시뮬레이션마다 다를 수 있다."""
     mass: float
     J: wp.mat33
     Ainv: wp.mat44
@@ -104,7 +114,7 @@ class State:
     c: wp.vec3
     ph: wp.vec3
     w: wp.vec3
-    arm_q: vec6
+    arm_q: vecq
     # 센서
     bias: wp.vec3
     p: wp.vec3
@@ -116,6 +126,9 @@ class State:
     frame: wp.vec3
     frame_dist: float
     frame_ok: int
+    frame2: wp.vec3
+    frame2_dist: float
+    frame2_ok: int
     # 칼만 필터
     x: mat43
     P: wp.mat44
@@ -212,9 +225,9 @@ def raw_axis(a: float, w: float, ph: float, t: float):
 
 @wp.func
 def raw(w: wp.vec3, ph: wp.vec3, t: float):
-    px, vx = raw_axis(.10, w[0], ph[0], t)
-    py, vy = raw_axis(.16, w[1], ph[1], t)
-    pz, vz = raw_axis(.06, w[2], ph[2], t)
+    px, vx = raw_axis(SWING[0], w[0], ph[0], t)
+    py, vy = raw_axis(SWING[1], w[1], ph[1], t)
+    pz, vz = raw_axis(SWING[2], w[2], ph[2], t)
     return wp.vec3(px, py, pz), wp.vec3(vx, vy, vz)
 
 
@@ -222,15 +235,15 @@ def raw(w: wp.vec3, ph: wp.vec3, t: float):
 def path(s: State, t: float):
     p = s.c
     v = wp.vec3()
-    A = .18
+    A = SWING[1]
     w = s.speed / A
     if s.kind == 1:
         p = s.c + wp.vec3(0., A * wp.sin(w * t + s.ph[0]), 0.)
         v = wp.vec3(0., s.speed * wp.cos(w * t + s.ph[0]), 0.)
     elif s.kind == 2:
         a = w * t + s.ph[0]
-        p = s.c + wp.vec3(A * wp.cos(a) * .6, A * wp.sin(a), 0.)
-        v = wp.vec3(-A * w * wp.sin(a) * .6, A * w * wp.cos(a), 0.)
+        p = s.c + wp.vec3(A * wp.cos(a) * .4, A * wp.sin(a), 0.)
+        v = wp.vec3(-A * w * wp.sin(a) * .4, A * w * wp.cos(a), 0.)
     elif s.kind == 3:
         rp, rv = raw(s.w, s.ph, t)
         p = s.c + rp
@@ -252,12 +265,12 @@ def path(s: State, t: float):
 
 
 @wp.func
-def solve6(A: mat66, b: vec6):
-    """대칭 양정부호 6x6 연립방정식(촐레스키)."""
-    L = mat66()
-    y = vec6()
-    x = vec6()
-    for i in range(6):
+def solve5(A: matq, b: vecq):
+    """대칭 양정부호 5x5 연립방정식(촐레스키)."""
+    L = matq()
+    y = vecq()
+    x = vecq()
+    for i in range(5):
         for j in range(i + 1):
             s = A[i, j]
             for k in range(j):
@@ -266,27 +279,28 @@ def solve6(A: mat66, b: vec6):
                 L[i, i] = wp.sqrt(wp.max(s, 1e-12))
             else:
                 L[i, j] = s / L[j, j]
-    for i in range(6):
+    for i in range(5):
         s = b[i]
         for k in range(i):
             s -= L[i, k] * y[k]
         y[i] = s / L[i, i]
-    for ii in range(6):
-        i = 5 - ii
+    for ii in range(5):
+        i = 4 - ii
         s = y[i]
-        for k in range(i + 1, 6):
+        for k in range(i + 1, 5):
             s -= L[k, i] * x[k]
         x[i] = s / L[i, i]
     return x
 
 
 @wp.func
-def arm_track(c: Const, q: vec6, target: wp.vec3, v: wp.vec3):
-    """Arm.track: 목표 위치·속도 -> 관절 속도."""
+def arm_track(c: Const, q: vecq, target: wp.vec3, v: wp.vec3):
+    """Arm.track: 목표 위치·속도 -> 관절 속도, 무게로 처지는 각도."""
     p = c.base_p
     R = c.base_R
-    ax = mat66()                          # 0~2열 관절 위치, 3~5열 관절 축
-    for i in range(6):
+    sag = vecq()
+    ax = mat56()                          # 0~2열 관절 위치, 3~5열 관절 축
+    for i in range(N):
         p = p + R @ c.body_p[i]
         R = R @ c.body_R[i]
         a = R @ c.axis[i]
@@ -294,25 +308,32 @@ def arm_track(c: Const, q: vec6, target: wp.vec3, v: wp.vec3):
             ax[i, k] = p[k]
             ax[i, 3 + k] = a[k]
         R = R @ wp.quat_to_matrix(wp.quat_from_axis_angle(c.axis[i], q[i]))
+        com = p + R @ c.link_c[i]           # Arm.sag
+        for j in range(i + 1):
+            sag[j] += c.link_m[i] * 9.81 * (ax[j, 3] * (com[1] - ax[j, 1]) - ax[j, 4] * (com[0] - ax[j, 0])) / SERVO_KP
     sp = p + R @ c.site_p
+    com = p + R @ c.link_c[N]
+    for j in range(N):
+        sag[j] += c.link_m[N] * 9.81 * (ax[j, 3] * (com[1] - ax[j, 1]) - ax[j, 4] * (com[0] - ax[j, 0])) / SERVO_KP
     S = R @ c.site_R
-    J = mat66()
-    for i in range(6):
+    J = matq()
+    for i in range(N):
         a = wp.vec3(ax[i, 3], ax[i, 4], ax[i, 5])
         l = wp.cross(a, sp - wp.vec3(ax[i, 0], ax[i, 1], ax[i, 2]))
         for k in range(3):
             J[k, i] = l[k]
-            J[3 + k, i] = a[k]
+            if k < 2:
+                J[3 + k, i] = a[k]
     ep = target - sp
-    er = .5 * wp.vec3(S[1, 2] - S[2, 1], S[2, 0] - S[0, 2], S[0, 1] - S[1, 0])
-    b = vec6(v[0] + 5. * ep[0], v[1] + 5. * ep[1], v[2] + 5. * ep[2], 5. * er[0], 5. * er[1], 5. * er[2])
+    er = wp.vec2(S[1, 2], -S[0, 2])
+    b = vecq(v[0] + 5. * ep[0], v[1] + 5. * ep[1], v[2] + 5. * ep[2], 5. * er[0], 5. * er[1])
     A = J @ wp.transpose(J)
-    for i in range(6):
-        A[i, i] = A[i, i] + 1e-3
-    dq = wp.transpose(J) @ solve6(A, b)
-    for i in range(6):
-        dq[i] = wp.clamp(dq[i], -2.5, 2.5)
-    return dq
+    for i in range(5):
+        A[i, i] = A[i, i] + 1e-4
+    dq = wp.transpose(J) @ solve5(A, b)
+    for i in range(N):
+        dq[i] = wp.clamp(dq[i], -Q_MAX, Q_MAX)
+    return dq, sag
 
 
 # ---------------------------------------------------------------- 드론 (drone.py)
@@ -335,7 +356,7 @@ def imitate(c: Const, cam: float, x: wp.vec3, R: wp.mat33, pad: wp.vec3, R_pad: 
         for j in range(4):
             q = Rt @ (pad + R_pad @ c.corners[4 * i + j] - x) + wp.vec3(0., 0., cam)
             z = -q[2]
-            if not (z > .005 and FOCAL * wp.abs(q[0]) < EDGE_X * z and FOCAL * wp.abs(q[1]) < EDGE_Y * z):
+            if not (z > .003 and FOCAL * wp.abs(q[0]) < EDGE_X * z and FOCAL * wp.abs(q[1]) < EDGE_Y * z):
                 good = 0
         if good == 1:
             seen = 1
@@ -404,15 +425,15 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, touching: in
         return s, wp.vec3(), 0
     vz = 0.
     h0 = s.h
-    r_off = .08
-    r_dv = .15
+    r_off = .08 * L
+    r_dv = .12
     r_wait = .5
-    r_near = .4
+    r_near = .4 * L
     if use_act == 1:
-        r_off = .15
-        r_dv = .5
+        r_off = .15 * L
+        r_dv = .3
         r_wait = .1
-        r_near = .6
+        r_near = .6 * L
     if s.state != DESCEND:
         s.commit = 0
         s.t_gate = -1.
@@ -423,7 +444,7 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, touching: in
             s.state = ALIGN
             s.t_state = t
     elif s.state == ALIGN:
-        s.h += wp.clamp(HOVER - s.h, -.5 * dt, .5 * dt)
+        s.h += wp.clamp(HOVER - s.h, -RATE_HI * dt, RATE_HI * dt)
         if (not seen) and t - s.last_seen > 1.5:
             s.state = APPROACH
             s.t_state = t
@@ -431,14 +452,14 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, touching: in
             s.state = DESCEND
             s.t_state = t
     elif s.state == DESCEND:
-        cone = .07 + .12 * wp.max(foot, 0.)
-        lost = (not seen) and foot > .12          # 통신이 있을 때만 다룬다
+        cone = .07 * L + .12 * wp.max(foot, 0.)
+        lost = (not seen) and foot > .12 * L      # 통신이 있을 때만 다룬다
         rough = foot < .8 * SAFE and (dv > QUIT_V or tilt > QUIT_TILT)
         if touching == 0 and (lost or off > 2. * cone or rough):
             s.aborts += 1
             s.state = ALIGN
             s.t_state = t
-        elif off < cone or foot < .12:
+        elif off < cone or foot < .12 * L:
             if s.commit == 0 and s.h <= GATE:
                 if s.t_gate < 0.:
                     s.t_gate = t
@@ -447,53 +468,53 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, touching: in
                 limit = CALM
                 if t - s.t_gate > WAIT:
                     limit = wp.min(wp.max(CALM, 1.15 * s.calmest), CALM_MAX)
-                if off < .06 and soon < limit:
+                if off < .06 * L and soon < limit:
                     s.commit = 1
                     if soon >= CALM:
                         s.late = 1
             if s.commit == 1 or s.h > GATE:
-                rate = .25
-                if s.h > .5 or (s.commit == 1 and a_now > .8):
-                    rate = .45
-                s.h = wp.max(s.h - rate * dt, -.15)
+                rate = RATE_LOW
+                if s.h > .5 * L or (s.commit == 1 and a_now > .8):
+                    rate = RATE_HI
+                s.h = wp.max(s.h - rate * dt, HOLD_H)
                 vz = -rate
-        if s.state == DESCEND and settled == 1 and foot < .10:
+        if s.state == DESCEND and settled == 1 and foot < .10 * L:
             s.state = LANDED
             s.t_state = t
             return s, wp.vec3(), 0
     if use_act == 1 and s.state != APPROACH:
-        s.h = wp.min(wp.max(s.h - act[2] * dt, wp.min(-.15, s.h)), wp.max(HOVER, s.h))
+        s.h = wp.min(wp.max(s.h - act[2] * dt, wp.min(HOLD_H, s.h)), wp.max(HOVER, s.h))
         vz -= act[2]
     if s.state != APPROACH:
         sink = SINK
-        if foot < .25:
+        if foot < LOW:
             sink = SINK_LOW
         s.h = wp.max(s.h, h0 - sink * dt)
         vz = wp.max(vz, -sink)
         flr = -1.
         if use_act == 1:
-            flr = wp.min(2.5 * (off - .17), HOVER)
+            flr = wp.min(2.5 * (off - .17 * L), HOVER)
         if touching == 0 and (dv > SAFE_V or tilt > SAFE_TILT or off > SAFE_OFF):
             flr = wp.max(flr, SAFE)
         if s.h < flr:
-            vz = wp.min(1., (flr - s.h) / .1)
-            s.h = wp.min(h0 + 1.5 * dt, flr)
-    s.lim = TILT_LOW + (TILT - TILT_LOW) * wp.clamp((foot - .2) / .4, 0., 1.)
+            vz = wp.min(.8 * CLIMB, (flr - s.h) / .1)
+            s.h = wp.min(h0 + CLIMB * dt, flr)
+    s.lim = TILT_LOW + (TILT - TILT_LOW) * wp.clamp((foot / L - .2) / .4, 0., 1.)
     e = pad + wp.vec3(0., 0., s.h + leg) - p
-    ep = clampv(e, wp.vec3(-.8, -.8, -.8), wp.vec3(.8, .8, .8))
+    ep = clampv(e, wp.vec3(-.4, -.4, -.4), wp.vec3(.4, .4, .4))
     near = 1.
     if s.state == APPROACH:
-        near = wp.clamp(1.5 - off / .6, 0., 1.)
+        near = wp.clamp(1.5 - off / (.6 * L), 0., 1.)
     ev = near * vpad + wp.vec3(0., 0., vz) - v
     if s.state != APPROACH and wp.length(ep) < .3:
         s.I = clampv(s.I + ep * dt, wp.vec3(-.4, -.4, -.4), wp.vec3(.4, .4, .4))
     ff = clampv(apad, wp.vec3(-7., -7., -7.), wp.vec3(7., 7., 7.)) + clampv(jpad, wp.vec3(-30., -30., -30.), wp.vec3(30., 30., 30.)) * lead
     if s.state == APPROACH:
-        ep = ep * wp.min(1., .6 / wp.max(wp.length(ep), 1e-6))
-        ev = clampv(ev, wp.vec3(-1.2, -1.2, -1.2), wp.vec3(1.2, 1.2, 1.2))
+        ep = ep * wp.min(1., .35 / wp.max(wp.length(ep), 1e-6))
+        ev = clampv(ev, wp.vec3(-.8, -.8, -.8), wp.vec3(.8, .8, .8))
     acc = wp.cw_mul(KP, ep) + wp.cw_mul(KV, ev) + 3. * s.I + near * ff
-    if s.commit == 1 and foot < .09:
-        cap = 1.2 + 60. * wp.max(off - .06, 0.)
+    if s.commit == 1 and foot < .09 * L:
+        cap = 1.2 + 60. * wp.max(off / L - .06, 0.)
         k = wp.min(1., cap / wp.max(wp.length(wp.vec2(acc[0], acc[1])), 1e-6))
         acc = wp.vec3(acc[0] * k, acc[1] * k, acc[2])
     if use_act == 1 and s.state != APPROACH:
@@ -547,7 +568,7 @@ def pad_velocity(c: Const, w: int, pad: wp.vec3, xanchor: wp.array2d(dtype=wp.ve
                  qvel: wp.array2d(dtype=float)):
     """Arm.report의 속도: 실제 관절 속도로 계산한 패드 속도."""
     v = wp.vec3()
-    for i in range(6):
+    for i in range(N):
         v += wp.cross(xaxis[w, i], pad - xanchor[w, i]) * qvel[w, i]
     return v
 
@@ -591,17 +612,17 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp
             s = s3
             tp = tp + s.co
             tv = tv + s.cv
-        dq = arm_track(c, s.arm_q, tp, tv)
+        dq, sag = arm_track(c, s.arm_q, tp, tv)
         s.arm_q = s.arm_q + dq * (5. * DT)
-        for i in range(6):
-            ctrl[w, i] = s.arm_q[i] + ARM_LAG * dq[i]
+        for i in range(N):
+            ctrl[w, i] = s.arm_q[i] + ARM_LAG * dq[i] + sag[i]
     xp = xpos[w, c.bid]
     T = rot(xquat[w, c.bid])
     R = s.tip @ T                         # 드론이 아는 자세
     vel = wp.vec3(qvel[w, c.v0], qvel[w, c.v0 + 1], qvel[w, c.v0 + 2])
-    e, r = noise3(r, .01 * ns)
+    e, r = noise3(r, POS_NOISE * ns)
     s.p = xp + s.bias + e
-    e, r = noise3(r, .03 * ns)
+    e, r = noise3(r, VEL_NOISE * ns)
     s.v = vel + e
     e, r = noise3(r, .01 * ns)
     om = wp.vec3(qvel[w, c.v0 + 3], qvel[w, c.v0 + 4], qvel[w, c.v0 + 5]) + e
@@ -612,13 +633,13 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp
         if s.mail_ok == 1:
             d = LINK_DELAY
             if t - s.last_seen > 1.:
-                x1, P1 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.mail_p, .4)
+                x1, P1 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.mail_p, .15)
                 s.x = x1
                 s.P = P1
             x2, P2 = kf_update(s.x, s.P, wp.vec4(0., 1., -d, d * d / 2.), s.mail_v, .02)
             s.x = x2
             s.P = P2
-        e, r = noise3(r, .005 * ns)
+        e, r = noise3(r, .003 * ns)
         s.mail_p = pad + e
         e, r = noise3(r, .01 * ns)
         s.mail_v = pad_velocity(c, w, pad, xanchor, xaxis, qvel) + e
@@ -628,21 +649,24 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp
             d = CAM_DELAY
             if t - s.last_seen > 1.:
                 P3 = s.P
-                P3[0, 0] = P3[0, 0] + .3
+                P3[0, 0] = P3[0, 0] + .05
                 s.P = P3
-            x4, P4 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.frame, .01 + .02 * s.frame_dist)
+            x4, P4 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.frame, .003 + .02 * s.frame_dist)
             s.x = x4
             s.P = P4
             s.last_seen = t
-        s.frame_ok = 0
+        s.frame = s.frame2
+        s.frame_dist = s.frame2_dist
+        s.frame_ok = s.frame2_ok
+        s.frame2_ok = 0
         if s.state != LANDED:
             seen, rel, h = imitate(c, f.cam, xp, T, pad, rot(site_xquat[w, c.site]))
-            e, r = noise3(r, (.0002 + .0012 * h * h * h) * ns)
-            rel = rel + e - wp.vec3(0., 0., .004 * h * h)
+            e, r = noise3(r, L * (.0002 + .0012 * (h / L) * (h / L) * (h / L)) * ns)
+            rel = rel + e - wp.vec3(0., 0., .004 * h * h / L)
             if seen == 1:
-                s.frame = s.p + R @ rel
-                s.frame_dist = wp.abs(rel[2])
-                s.frame_ok = 1
+                s.frame2 = s.p + R @ rel
+                s.frame2_dist = wp.abs(rel[2])
+                s.frame2_ok = 1
 
     # Sim.feel. 처음에는 앞 비행의 접촉이 남아 있을 수 있다
     touching = int(n > 0 and legs >= 1)
@@ -659,7 +683,7 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp
     else:
         s.t_two = -1
     settled = int(s.t_two >= 0 and n - s.t_two >= SETTLE_N)
-    if xp[2] - pad[2] < 1.5:
+    if xp[2] - pad[2] < 1.5 * L:
         s.lean = wp.max(s.lean, lean)
     was = s.state
     s2, acc, on = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(R[2, 2], -1., 1.))), touching, settled, act[w], use_act)
@@ -669,7 +693,7 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp
         cmd = flight(f, acc, R, om, s.lim)
     s.thrust = s.thrust + (cmd - s.thrust) * (DT / s.lag)
     for i in range(4):                    # Sim.lift
-        d3 = site_xpos[w, c.rotors[i]] - pad
+        d3 = wp.transpose(rot(site_xquat[w, c.site])) @ (site_xpos[w, c.rotors[i]] - pad)
         over = wp.clamp((PAD + f.rotor - wp.abs(d3[0])) / (2. * f.rotor), 0., 1.) * wp.clamp((PAD + f.rotor - wp.abs(d3[1])) / (2. * f.rotor), 0., 1.)
         if d3[2] <= 0.:
             over = 0.
@@ -695,7 +719,7 @@ def after(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: wp
     s.n += 1
     t = float(s.n) * DT
     xp = xpos[w, c.bid]
-    if not (xp[2] >= .3 and rot(xquat[w, c.bid])[2, 2] >= .3):       # 계산이 터져 NaN이 된 경우도 추락으로 센다
+    if not (xp[2] >= FLOOR_Z and rot(xquat[w, c.bid])[2, 2] >= .3):       # 계산이 터져 NaN이 된 경우도 추락으로 센다
         s.crashed = 1
     over = t >= c.tmax - 1e-4
     if s.t_land >= 0.:
@@ -705,7 +729,7 @@ def after(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: wp
         rel = xp - site_xpos[w, c.site]
         s.off = wp.length(wp.vec2(rel[0], rel[1]))
         s.slip = wp.length(wp.vec2(rel[0], rel[1]) - s.spot)
-        s.stay = int(s.t_land >= 0. and s.crashed == 0 and s.off < MAX_OFF and wp.abs(rel[2] - F[w].leg) < .03)
+        s.stay = int(s.t_land >= 0. and s.crashed == 0 and s.off < MAX_OFF and wp.abs(rel[2] - F[w].leg) < .012)
         s.ok = int(s.stay == 1 and s.hit[0] <= MAX_SINK and s.hit[1] <= MAX_SIDE and s.hit[2] <= MAX_TILT and s.slip <= MAX_SLIP)
     S[w] = s
 
@@ -730,14 +754,14 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
         z = wp.randf(r)
         if u < .75:
             s.kind = 3
-            s.speed = .4 + (vmax_random - .4) * z
+            s.speed = .08 + (vmax_random - .08) * z
         elif u < .95:
             s.kind = 2
-            s.speed = .3 + (vmax_circle - .3) * z
+            s.speed = .08 + (vmax_circle - .08) * z
         else:
             s.kind = 0
             s.speed = 0.
-    e, r = uni3(r, wp.vec3(-.08, -.18, -.12), wp.vec3(.08, .18, .08))
+    e, r = uni3(r, -SPREAD, SPREAD)
     s.c = HOME + e
     e, r = uni3(r, wp.vec3(), wp.vec3(wp.TAU, wp.TAU, wp.TAU))
     s.ph = e
@@ -749,10 +773,10 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
             top = wp.max(top, wp.length(vv))
         s.w = e * (s.speed / top)
     ang = wp.randf(r, -wp.PI, wp.PI)
-    rad = wp.randf(r, 1.5, 2.5)
-    z0 = wp.randf(r, 1.8, 2.6)
-    start = wp.vec3(rad * wp.cos(ang) + .5, rad * wp.sin(ang), z0)
-    e, r = uni3(r, wp.vec3(-.3, -.3, -.15), wp.vec3(.3, .3, .15))
+    rad = wp.randf(r, .7, 1.2)
+    z0 = wp.randf(r, .55, .9)
+    start = wp.vec3(rad * wp.cos(ang) + HOME[0], rad * wp.sin(ang), z0)
+    e, r = uni3(r, -POS_BIAS, POS_BIAS)
     s.bias = e
     # 기체 설정과 실제가 다른 정도
     k = c.vary
@@ -781,14 +805,14 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
     s.t_land = -1.
     s.thrust = wp.vec4(1., 1., 1., 1.) * (F[w].mass * G / 4.)
     S[w] = s
-    for i in range(6):
+    for i in range(N):
         qpos[w, i] = c.q_home[i]
-        ctrl[w, i] = c.q_home[i]
+        ctrl[w, i] = c.c_home[i]
     for i in range(3):
         qpos[w, c.q0 + i] = start[i]
         qpos[w, c.q0 + 4 + i] = 0.
     qpos[w, c.q0 + 3] = 1.
-    for i in range(12):
+    for i in range(N + 6):
         qvel[w, i] = 0.
         warm[w, i] = 0.
     for i in range(4):
@@ -810,17 +834,17 @@ def observe(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: 
     x = s.x
     t = float(s.n) * DT
     o = vec_obs()
-    o[0] = (x[0, 0] - s.p[0]) / .15
-    o[1] = (x[0, 1] - s.p[1]) / .15
-    o[2] = (s.p[2] - F[w].leg - x[0, 2]) / .4
-    o[3] = s.h / .4
+    o[0] = (x[0, 0] - s.p[0]) / (.15 * L)
+    o[1] = (x[0, 1] - s.p[1]) / (.15 * L)
+    o[2] = (s.p[2] - F[w].leg - x[0, 2]) / (.4 * L)
+    o[3] = s.h / (.4 * L)
     for i in range(3):
-        o[4 + i] = (x[1, i] - s.v[i]) / .4
-        o[7 + i] = x[1, i] / .6
-        o[10 + i] = x[2, i] / 3.
+        o[4 + i] = (x[1, i] - s.v[i]) / .15
+        o[7 + i] = x[1, i] / .2
+        o[10 + i] = x[2, i] / 2.
     for i in range(2):
         o[13 + i] = x[3, i] / 10.
-        o[15 + i] = s.up[i] / .25
+        o[15 + i] = s.up[i] / .15
         o[17 + i] = s.I[i] / .2
     o[19] = wp.min(t - s.last_seen, 1.)
     o[20] = float(s.state == DESCEND)
@@ -837,24 +861,24 @@ def observe(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: 
         o[OBS + 6 + i] = s.info_p[i]
         s.info_o[i] = s.co[i] / REACH[i]
         s.info_v[i] = s.cv[i] / C_SPEED
-        s.info_p[i] = pv[i] / .7
+        s.info_p[i] = pv[i] / .3
     S[w] = s
     for i in range(OBS + OBS_ARM):
         obs[w, i] = o[i]
     rel = xpos[w, c.bid] - site_xpos[w, c.site]
     for i in range(3):
-        extra[w, i] = wp.clamp(rel[i] / .3, -5., 5.)
-        extra[w, 3 + i] = wp.clamp(qvel[w, c.v0 + i], -5., 5.)
+        extra[w, i] = wp.clamp(rel[i] / (.3 * L), -5., 5.)
+        extra[w, 3 + i] = wp.clamp(qvel[w, c.v0 + i] / .3, -5., 5.)
     extra[w, 6] = float(s.state == APPROACH)
     extra[w, 7] = float(s.state == LANDED)
-    extra[w, 8] = s.speed
+    extra[w, 8] = s.speed / .3
     for i in range(3):
-        extra[w, 9 + i] = (s.gust[i] + s.breeze[i]) / .5
-        extra[w, 12 + i] = s.hit[i] * wp.vec3(2., 3., .1)[i]
+        extra[w, 9 + i] = (s.gust[i] + s.breeze[i]) / .01
+        extra[w, 12 + i] = s.hit[i] / wp.vec3(MAX_SINK, MAX_SIDE, MAX_TILT)[i]
     for j in range(3):                    # 앞으로의 패드 속도
         _q, pv = path(s, t + .15 + .25 * float(j))
         for i in range(3):
-            extra[w, 15 + 3 * j + i] = pv[i] / .7
+            extra[w, 15 + 3 * j + i] = pv[i] / .3
     active[w] = int((s.state == ALIGN or s.state == DESCEND) and s.done == 0)
 
 
@@ -868,7 +892,7 @@ def score(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: wp
     if s.done == 1:
         r = -s.phi
         if s.ok == 1:
-            r += 2.5 - 3. * s.off - s.hit[0] - 1.5 * s.hit[1] - .02 * s.hit[2] - 4. * s.slip
+            r += 2.5 - 3. * s.off / L - .5 * s.hit[0] / MAX_SINK - .45 * s.hit[1] / MAX_SIDE - .2 * s.hit[2] / MAX_TILT - .2 * s.slip / MAX_SLIP
         elif s.stay == 1:                 # 내려앉았지만 기준을 넘었다. 넘은 만큼 감점
             r -= .7 * (wp.clamp(s.hit[0] / MAX_SINK - 1., 0., 1.) + wp.clamp(s.hit[1] / MAX_SIDE - 1., 0., 1.)
                        + wp.clamp(s.hit[2] / MAX_TILT - 1., 0., 1.) + wp.clamp(s.slip / MAX_SLIP - 1., 0., 1.))
@@ -878,7 +902,7 @@ def score(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: wp
             r -= .5
     elif s.state == ALIGN or s.state == DESCEND:
         e = xpos[w, c.bid] - site_xpos[w, c.site]
-        phi = -wp.min(wp.length(wp.vec2(e[0], e[1])), 1.) - .5 * wp.clamp(e[2] - F[w].leg, 0., 1.3)
+        phi = -wp.min(wp.length(wp.vec2(e[0], e[1])) / L, 1.) - .5 * wp.clamp((e[2] - F[w].leg) / L, 0., 1.3)
         if s.begun == 1:
             r = GAMMA * phi - s.phi
         r -= .003 * (1. - wp.min(s.up[2], 1.)) / .015        # 많이 기울수록 감점(10도에서 .003)
@@ -897,10 +921,10 @@ def score(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xpos: wp
 
 class GpuSim:
     """nworld개를 한꺼번에 돌린다. 값은 torch 텐서(obs, extra, active, rew, done, info, act)로 복사 없이 주고받는다."""
-    def __init__(self, nworld, seed=0, tmax=20., hold=4., wind=.3, noise=1., use_act=True, vmax_random=1.1, vmax_circle=.9,
+    def __init__(self, nworld, seed=0, tmax=20., hold=4., wind=H.GUST, noise=1., use_act=True, vmax_random=.3, vmax_circle=.25,
                  catch=False, frames=None, vary=1., device="cuda:0"):
-        """frames: 섞어서 날릴 기체들(airframe.Airframe). 안 주면 AIRFRAME 하나만 쓴다."""
-        frames = frames or [AF.AIRFRAME]
+        """frames: 섞어서 날릴 기체들(hardware.Airframe). 안 주면 AIRFRAME 하나만 쓴다."""
+        frames = frames or [H.AIRFRAME]
         wp.init()
         cpu = Sim(tmax=tmax, hold=hold, wind=wind, fast=True, catch=catch, frame=frames[0])
         cpu.reset()
@@ -928,13 +952,13 @@ class GpuSim:
 
     def _const(self, m, d, cpu, wind, noise, tmax, hold):
         c = Const()
-        arms = [m.jnt_bodyid[i] for i in range(6)]
-        assert all(m.jnt_pos[i] @ m.jnt_pos[i] == 0 for i in range(6)) and m.nv == 12
+        arms = [m.jnt_bodyid[i] for i in range(N)]
+        assert all(m.jnt_pos[i] @ m.jnt_pos[i] == 0 for i in range(N)) and m.nv == N + 6
         def mat(q):
             R = np.zeros(9); mujoco.mju_quat2Mat(R, q); return R.reshape(3, 3)
         c.body_p = wp.array(m.body_pos[arms], dtype=wp.vec3)
         c.body_R = wp.array(np.array([mat(m.body_quat[b]) for b in arms]), dtype=wp.mat33)
-        c.axis = wp.array(m.jnt_axis[:6], dtype=wp.vec3)
+        c.axis = wp.array(m.jnt_axis[:N], dtype=wp.vec3)
         c.corners = wp.array(D.CORNERS.reshape(-1, 3), dtype=wp.vec3)
         c.legs = wp.array(sorted(cpu.legs), dtype=int)
         base, tip, site = m.body_parentid[arms[0]], arms[-1], cpu.arm.site
@@ -942,7 +966,11 @@ class GpuSim:
         Rt = d.xmat[tip].reshape(3, 3)
         c.site_p = wp.vec3(*(Rt.T @ (d.site_xpos[site] - d.xpos[tip])))
         c.site_R = wp.mat33(*(Rt.T @ d.site_xmat[site].reshape(3, 3)).ravel())
-        c.q_home, c.home_p = vec6(*cpu.arm.q), wp.vec3(*d.site_xpos[site])
+        c.link_m = wp.array(m.body_mass[cpu.arm.links], dtype=float)
+        pad = cpu.arm.links[-1]                 # 패드의 무게중심은 마지막 관절에서 본 위치로 둔다
+        c.link_c = wp.array(np.vstack([m.body_ipos[arms], Rt.T @ (d.xipos[pad] - d.xpos[tip])]), dtype=wp.vec3)
+        c.c_home = vecq(*d.ctrl[:N])
+        c.q_home, c.home_p = vecq(*cpu.arm.q), wp.vec3(*d.site_xpos[site])
         q = np.zeros(4); mujoco.mju_mat2Quat(q, d.site_xmat[site]); c.home_q = wp.quat(*q)
         c.bid, c.site, c.padg, c.q0, c.v0 = int(cpu.bid), int(site), int(cpu.padg), int(cpu.q0), int(cpu.v0)
         c.rotors = wp.array(cpu.rotors, dtype=int)

@@ -13,6 +13,7 @@ from multiprocessing import get_context
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")      # 프로세스마다 스레드를 여러 개 쓰면 오히려 느리다
 import numpy as np
+from hardware import L, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
 from policy import LIMIT, OBS, OBS_ARM, Policy, observe
 from sim import POLICY_EVERY, Sim
 
@@ -25,11 +26,11 @@ class Env:
     """50Hz로 보정값을 받는 학습 환경. 접근 단계와 착지 뒤 기다리는 시간은 건너뛴다."""
     def __init__(self, seed, joint=False):
         self.joint = joint
-        self.s, self.rng = Sim(tmax=14., hold=1.5, fast=True, catch=joint), np.random.default_rng(seed)
+        self.s, self.rng = Sim(tmax=20., hold=1.5, fast=True, catch=joint), np.random.default_rng(seed)
 
     def reset(self):
         kind = self.rng.choice(["random", "circle", "static"], p=[.8, .13, .07])
-        self.speed = {"random": (1.45 if self.joint else 1.15) - .8 * self.rng.random()**1.5, "circle": self.rng.uniform(.3, .9), "static": 0.}[kind]
+        self.speed = {"random": self.rng.uniform(.08, .3 if self.joint else .25), "circle": self.rng.uniform(.08, .25), "static": 0.}[kind]
         self.kind = kind
         self.s.reset(kind, self.speed, int(self.rng.integers(10**6, 2**31)))    # 평가용 seed(0~9999)와 겹치지 않게
         self._skip()
@@ -46,12 +47,12 @@ class Env:
         e = d.site_xpos[s.arm.site] - d.xpos[s.bid]
         now = d.qvel[s.v0:s.v0+3]
         ahead = np.concatenate([s.path(t + k)[1] for k in (0., .15, .3, .5, .8)])
-        return np.r_[observe(s, self.joint), np.clip(np.r_[e / .3, (ahead[:3] - now) / .5, (s.gust + s.breeze) / .5, ahead[3:] / .7], -5, 5)]
+        return np.r_[observe(s, self.joint), np.clip(np.r_[e / (.3 * L), (ahead[:3] - now) / .2, (s.gust + s.breeze) / .01, ahead[3:] / .3], -5, 5)]
 
     def _potential(self):
         """패드에 가까울수록 큰 값. 이 값의 변화를 보상에 더해 어느 쪽이 나은지 알려 준다."""
         e = self.s.d.xpos[self.s.bid] - self.s.d.site_xpos[self.s.arm.site]
-        return -min(np.linalg.norm(e[:2]), 1.) - .5 * np.clip(e[2] - self.s.f.leg, 0, 1.3)
+        return -min(np.linalg.norm(e[:2]) / L, 1.) - .5 * np.clip((e[2] - self.s.f.leg) / L, 0, 1.3)
 
     def step(self, a):
         s, a = self.s, np.clip(a, -1, 1)
@@ -65,16 +66,18 @@ class Env:
         self._skip()
         r = -.001 - .002 * float(a @ a)
         if not s.done:
-            phi = self._potential()
+            phi = self._potential(); r -= .2 * (1 - min(s.R[2, 2], 1.))      # 많이 기울수록 감점
             r += GAMMA * phi - self.phi; self.phi = phi
             return self.view(), r, False, None
         r -= self.phi
         q = s.result()
         if q["ok"]:
-            r += 2.5 - 4. * q["offset"] - 2.5 * q["impact"] - .01 * q["tilt"]
+            r += 2.5 - 3. * q["offset"] / L - .5 * q["sink"] / MAX_SINK - .45 * q["side"] / MAX_SIDE - .2 * q["tilt"] / MAX_TILT - .2 * q["slip"] / MAX_SLIP
+        elif q["stay"]:                       # 내려앉았지만 기준을 넘었다. 넘은 만큼 감점
+            r -= .7 * sum(min(max(q[k] / m - 1, 0), 1) for k, m in (("sink", MAX_SINK), ("side", MAX_SIDE), ("tilt", MAX_TILT), ("slip", MAX_SLIP)))
         else:
-            r -= 1. if q["crashed"] or q["t"] is not None else .5
-        return None, r, True, dict(kind=self.kind, speed=self.speed, ok=q["ok"], impact=q["impact"], crashed=q["crashed"], none=q["t"] is None)
+            r -= 2. if q["crashed"] or q["t"] is not None else .5
+        return None, r, True, dict(kind=self.kind, speed=self.speed, ok=q["ok"], impact=q["sink"], crashed=q["crashed"], none=q["t"] is None)
 
 
 def worker(pipe, seed, joint):
@@ -168,7 +171,7 @@ def main():
         if (total // len(X)) % 5 == 0:
             rate = lambda lo, hi: np.mean([i["ok"] for i in recent if i["kind"] == "random" and lo <= i["speed"] < hi] or [np.nan])
             print(f"{total/1e6:5.2f}M {time.time()-t0:5.0f}초  성공률 전체 {np.mean([i['ok'] for i in recent]):.2f}"
-                  f"  불규칙 ~0.6 {rate(0, .6):.2f}  0.6~0.8 {rate(.6, .8):.2f}  0.8~1.1 {rate(.8, 1.1):.2f}  1.1~ {rate(1.1, 2):.2f}"
+                  f"  불규칙 ~0.15 {rate(0, .15):.2f}  0.15~0.23 {rate(.15, .23):.2f}  0.23~ {rate(.23, 9):.2f}"
                   f"  추락 {np.mean([i['crashed'] for i in recent]):.2f}  미착륙 {np.mean([i['none'] for i in recent]):.2f}  닿는 속도 {np.mean([i['impact'] for i in recent if i['ok']]):.2f}  std {np.exp(logstd.detach().numpy()).round(2)}", flush=True)
     for p in pipes:
         p.send(None)

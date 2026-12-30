@@ -7,11 +7,11 @@ import argparse
 import os
 from multiprocessing import get_context
 import numpy as np
-from airframe import AIRFRAME, random_airframe
+from hardware import AIRFRAME, random_airframe
 from policy import LIMIT, Policy, observe
 from sim import POLICY_EVERY, Sim
 
-CASES = [("static", 0.), ("circle", .5), ("circle", .7), ("random", .5), ("random", .7), ("random", 1.)]
+CASES = [("static", 0.), ("circle", .1), ("circle", .2), ("random", .1), ("random", .2), ("random", .3)]
 
 FRAMES = [AIRFRAME, *(random_airframe(np.random.default_rng(i)) for i in range(3))]       # 잡음 없는 비교에서는 여러 기체로 확인한다
 

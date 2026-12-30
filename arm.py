@@ -2,8 +2,11 @@
 import mujoco
 import numpy as np
 
-LAG = 0.2   # UR5e 모델 관절 서보의 kv/kp. 속도에 비례한 지연을 미리 보상한다.
-HOME = np.array([.48, 0., .75])     # 팔이 끝까지 뻗지 않고 모든 궤적을 따라갈 수 있는 작업 중심
+import hardware as H
+from hardware import HOME
+
+N = len(H.JOINTS)                       # 관절 5개. 패드의 위치 셋과 수평 둘을 맞추고, 패드가 도는 방향은 정하지 않는다
+LAG = H.SERVO_DAMP / H.SERVO_KP         # 관절이 속도에 비례해 늦는 시간 [s]. 미리 보상한다
 
 
 class Arm:
@@ -12,41 +15,53 @@ class Arm:
         self.k = mujoco.MjData(model)        # 역기구학 계산용 사본
         self.site = model.site("pad_top").id
         self.jp, self.jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
+        self.joints = [model.joint(j).id for j in H.JOINTS]
+        self.links = [model.jnt_bodyid[j] for j in self.joints] + [model.body("pad").id]
         self.q = self._solve_home()
-        data.qpos[:6] = self.q
-        data.ctrl[:6] = self.q
+        data.qpos[:N] = self.q
+        data.ctrl[:N] = self.q + self.sag()
 
     def _err(self, q, target):
-        self.k.qpos[:6] = q
+        self.k.qpos[:N] = q
         mujoco.mj_kinematics(self.m, self.k)
         mujoco.mj_comPos(self.m, self.k)
         R = self.k.site_xmat[self.site].reshape(3, 3)
-        e_r = .5 * np.array([R[1, 2] - R[2, 1], R[2, 0] - R[0, 2], R[0, 1] - R[1, 0]])      # 기울기 오차
+        e_r = np.array([R[1, 2], -R[0, 2]])      # 기울기 오차(앞뒤, 좌우)
         return target - self.k.site_xpos[self.site], e_r
 
-    def _dq(self, vec, damp=1e-3):
+    def _dq(self, vec, damp=1e-4):
         mujoco.mj_jacSite(self.m, self.k, self.jp, self.jr, self.site)
-        J = np.vstack([self.jp[:, :6], self.jr[:, :6]])
-        return J.T @ np.linalg.solve(J @ J.T + damp * np.eye(6), vec)
+        J = np.vstack([self.jp[:, :N], self.jr[:2, :N]])
+        return J.T @ np.linalg.solve(J @ J.T + damp * np.eye(5), vec)
+
+    def sag(self):
+        """팔과 패드 무게 때문에 처지는 각도. 모터가 스프링처럼 버티므로 그만큼 더 올려 명령한다."""
+        k, m, tau = self.k, self.m, np.zeros(N)
+        for i, j in enumerate(self.joints):
+            for b in self.links[i:]:
+                r = k.xipos[b] - k.xanchor[j]
+                tau[i] += m.body_mass[b] * 9.81 * (k.xaxis[j][0] * r[1] - k.xaxis[j][1] * r[0])
+        return tau / H.SERVO_KP
 
     def _solve_home(self):
         """팔이 전부 패드 아래에 있는 자세(미리 찾아 둔 값)를 다듬는다."""
-        q = np.array([.2461, 2.9308, 1.1924, .5892, 1.5708, 1.3247])
+        q = H.START_Q.copy()
         for _ in range(50):
-            q = q + self._dq(np.r_[self._err(q, HOME)], 1e-4)
+            q = q + self._dq(np.r_[self._err(q, HOME)], 1e-6)
+        self._err(q, HOME)
         return q
 
     def track(self, p, v, dt):
         """목표 위치 p, 속도 v를 관절 명령으로 바꾼다."""
         ep, er = self._err(self.q, p)
-        dq = np.clip(self._dq(np.r_[v + 5 * ep, 5 * er]), -2.5, 2.5)
+        dq = np.clip(self._dq(np.r_[v + 5 * ep, 5 * er]), -H.SERVO_SPEED, H.SERVO_SPEED)
+        self.d.ctrl[:N] = self.q + dq * dt + LAG * dq + self.sag()
         self.q = self.q + dq * dt
-        self.d.ctrl[:6] = self.q + LAG * dq
 
     def report(self):
         """실제 관절 각도로 계산한 패드 위치와 속도(드론에 무선으로 보내는 값)."""
         mujoco.mj_jacSite(self.m, self.d, self.jp, None, self.site)
-        return self.d.site_xpos[self.site].copy(), self.jp[:, :6] @ self.d.qvel[:6]
+        return self.d.site_xpos[self.site].copy(), self.jp[:, :N] @ self.d.qvel[:N]
 
 
 class Catch:
@@ -54,9 +69,9 @@ class Catch:
 
     벗어나는 거리, 속도, 가속도에 한계가 있어서 패드를 완전히 멈추지는 못한다.
     """
-    RANGE = np.array([.12, .12, .05])      # 궤적에서 벗어날 수 있는 거리 [m]
-    SPEED, ACC = 1., 8.                    # 벗어나는 속도 [m/s], 가속도 [m/s^2]
-    LOW, HIGH = 1.6, 2.                    # 드론이 LOW 아래로 내려오면(패드 위에서 자리를 잡을 때부터) 돕고, HIGH 위로 올라가면 그만둔다 [m]
+    RANGE = H.HELP_RANGE                   # 궤적에서 벗어날 수 있는 거리 [m]
+    SPEED, ACC = H.HELP_SPEED, H.HELP_ACC      # 벗어나는 속도 [m/s], 가속도 [m/s^2]
+    LOW, HIGH = 1.6 * H.L, 2. * H.L                    # 드론이 LOW 아래로 내려오면(패드 위에서 자리를 잡을 때부터) 돕고, HIGH 위로 올라가면 그만둔다 [m]
     SHRINK, RAMP = .6, 1.                  # 궤적을 줄이는 비율, 다 줄이는 데 걸리는 시간 [s]
 
     def __init__(self):
@@ -85,9 +100,9 @@ class Motion:
     """패드 궤적. speed는 최고 속도 [m/s]."""
     def __init__(self, kind, speed, rng):
         self.kind, self.speed = kind, speed
-        self.c = HOME + rng.uniform([-.08, -.18, -.12], [.08, .18, .08])
+        self.c = HOME + rng.uniform(-H.SPREAD, H.SPREAD)
         self.ph = rng.uniform(0, 2 * np.pi, 3)
-        self.A = .18
+        self.A = H.SWING[1]
         if kind == "random":       # 세 축으로 불규칙하게(사인파 합)
             self.w = rng.uniform(.6, 1.4, 3)
             t = np.linspace(0, 60, 6000)
@@ -95,7 +110,7 @@ class Motion:
             self.w = self.w * speed / vmax
 
     def _raw(self, t):
-        a = np.array([.10, .16, .06])
+        a = H.SWING
         w1, w2 = self.w, self.w * 1.7
         p = a * (.6 * np.sin(w1 * t + self.ph) + .4 * np.sin(w2 * t + 2 * self.ph))
         v = a * (.6 * w1 * np.cos(w1 * t + self.ph) + .4 * w2 * np.cos(w2 * t + 2 * self.ph))
@@ -119,8 +134,8 @@ class Motion:
             v = np.array([0, self.speed * np.cos(w * t + self.ph[0]), 0])
         elif self.kind == "circle":
             a, r = w * 1.0 * t + self.ph[0], self.A
-            p = self.c + [r * np.cos(a) * .6, r * np.sin(a), 0]
-            v = np.array([-r * w * np.sin(a) * .6, r * w * np.cos(a), 0])
+            p = self.c + [r * np.cos(a) * .4, r * np.sin(a), 0]
+            v = np.array([-r * w * np.sin(a) * .4, r * w * np.cos(a), 0])
         else:
             p, v = self._raw(t)
             p = p + self.c

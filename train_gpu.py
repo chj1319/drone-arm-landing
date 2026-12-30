@@ -3,7 +3,7 @@
   python train_gpu.py --steps 40000000 --out policy.npz                 드론만
   python train_gpu.py --steps 40000000 --joint --out policy_joint.npz    드론과 팔 함께
 
-시뮬레이션의 4분의 1은 airframe.AIRFRAME으로, 나머지는 크기·무게·힘이 다른 기체로 난다.
+시뮬레이션의 4분의 1은 hardware.AIRFRAME으로, 나머지는 크기·무게·힘이 다른 기체로 난다.
 보상과 정책 구조는 train.py와 같다. 다른 점은 둘이다.
 - 시뮬레이션 수천 개가 같은 시계로 움직이므로, 접근 단계와 착지 뒤 기다리는 시간을 건너뛰지 못한다.
   그동안의 값은 정책 학습에서 빼고, 할인도 하지 않아 train.py와 같은 문제가 되게 한다.
@@ -15,7 +15,7 @@ from collections import deque
 import numpy as np
 import torch
 from torch import nn
-from airframe import AIRFRAME, random_airframe
+from hardware import AIRFRAME, random_airframe
 from gpu_sim import CRITIC_EXTRA, GAMMA, GpuSim
 from policy import LIMIT, OBS, OBS_ARM, Policy
 
@@ -33,7 +33,7 @@ def main():
     a.add_argument("--lr", type=float, default=5e-4)
     a.add_argument("--std", type=float, default=.3, help="처음에 섞을 탐색 잡음")
     a.add_argument("--entropy", type=float, default=.005, help="크게 하면 탐색 잡음이 천천히 줄어든다")
-    a.add_argument("--max-speed", type=float, help="불규칙 패드의 최고 속도 [m/s]. 기본값은 드론만 0.9, 함께 1.3")
+    a.add_argument("--max-speed", type=float, help="불규칙 패드의 최고 속도 [m/s]. 기본값은 드론만 0.25, 함께 0.3")
     a.add_argument("--joint", action="store_true", help="팔의 움직임도 함께 배운다")
     a.add_argument("--frames", type=int, default=48, help="섞어서 날릴 기체 수")
     a.add_argument("--init", help="이어서 학습할 파일(.npz)")
@@ -42,7 +42,7 @@ def main():
     torch.manual_seed(o.seed)
     rng = np.random.default_rng([o.seed, 9])
     frames = [AIRFRAME if i % 4 == 0 else random_airframe(rng) for i in range(o.frames)]
-    sim = GpuSim(o.envs, seed=o.seed, tmax=20., hold=1.5, vmax_random=o.max_speed or (1.3 if o.joint else .9), vmax_circle=.7, catch=o.joint, frames=frames)
+    sim = GpuSim(o.envs, seed=o.seed, tmax=20., hold=1.5, vmax_random=o.max_speed or (.3 if o.joint else .25), vmax_circle=.25, catch=o.joint, frames=frames)
     dev, N, T, H = sim.obs.device, o.envs, o.horizon, 64
     n_obs, n_act = (OBS + OBS_ARM, 6) if o.joint else (OBS, 3)
     actor = nn.Sequential(nn.Linear(n_obs, H), nn.Tanh(), nn.Linear(H, H), nn.Tanh(), nn.Linear(H, n_act)).to(dev)
@@ -114,8 +114,8 @@ def main():
             def rate(lo, hi):
                 w = (q[:, 0] == 3) & (q[:, 1] >= lo) & (q[:, 1] < hi)
                 return q[w, 2].mean() if w.any() else np.nan
-            print(f"{total/1e6:6.1f}M {sec:5.0f}초 ({total/sec/1e3:.0f}천/초)  성공률 전체 {q[:, 2].mean():.3f}  불규칙 ~0.6 {rate(0, .6):.3f}"
-                  f"  0.6~0.8 {rate(.6, .8):.3f}  0.8~ {rate(.8, 9):.3f}  추락 {q[:, 3].mean():.3f}  미착륙 {q[:, 4].mean():.3f}  앉았지만 불합격 {(q[:, 5] - q[:, 2]).mean():.3f}"
+            print(f"{total/1e6:6.1f}M {sec:5.0f}초 ({total/sec/1e3:.0f}천/초)  성공률 전체 {q[:, 2].mean():.3f}  불규칙 ~0.15 {rate(0, .15):.3f}"
+                  f"  0.15~0.23 {rate(.15, .23):.3f}  0.23~ {rate(.23, 9):.3f}  추락 {q[:, 3].mean():.3f}  미착륙 {q[:, 4].mean():.3f}  앉았지만 불합격 {(q[:, 5] - q[:, 2]).mean():.3f}"
                   f"  std {logstd.exp().detach().cpu().numpy().round(2)}", flush=True)
 
 

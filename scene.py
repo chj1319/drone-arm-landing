@@ -1,18 +1,17 @@
-"""로봇 팔(UR5e) + 착륙 패드 + 드론(Skydio X2) 장면을 만든다."""
+"""로봇 팔(SO-101) + 착륙 패드 + 드론 장면을 만든다. 치수는 hardware.py에 있다."""
 import os
 import cv2
 import mujoco
 import numpy as np
-from airframe import AIRFRAME
+from hardware import AIRFRAME, ARM_XML, JOINTS, L, PAD_HALF, PAD_MASS, SERVO_DAMP, SERVO_KP, SERVO_MAX
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PAD_HALF = 0.34            # 패드 한 변의 절반 [m]
-RIM = 0.035                # 패드 테두리 띠의 폭 [m]
+RIM = .1 * PAD_HALF        # 패드 테두리 띠의 폭 [m]
 IMG_W, IMG_H, FOVY = 640, 480, 90.0
 
 # 마커 id -> (중심 x, 중심 y, 한 변). 멀리서는 큰 것 4개, 가까이서는 가운데 작은 것을 본다.
-MARKERS = {0: (-.17, .17, .20), 1: (.17, .17, .20),
-           2: (.17, -.17, .20), 3: (-.17, -.17, .20), 4: (0., 0., .08)}
+MARKERS = {i: (x * L, y * L, s * L) for i, (x, y, s) in enumerate(
+    ((-.17, .17, .20), (.17, .17, .20), (.17, -.17, .20), (-.17, -.17, .20), (0., 0., .08)))}
 DICT = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
 
 
@@ -21,6 +20,9 @@ def marker_corners(i):
     x, y, s = MARKERS[i]
     h = s / 2
     return np.array([[x-h, y+h, 0], [x+h, y+h, 0], [x+h, y-h, 0], [x-h, y-h, 0]])
+
+
+PAD_QUAT = [0, .70710678, 0, .70710678]     # 패드 좌표축: x는 손목 쪽, z는 위
 
 
 def pad_image(px=1200):
@@ -40,49 +42,42 @@ def pad_image(px=1200):
     return rgb
 
 
-def fit(drone, f):
-    """X2 모델의 치수와 무게를 기체 설정 f에 맞춘다."""
-    k, b = f.scale, drone.body("x2")
-    for mesh in drone.meshes:
-        mesh.scale = np.full(3, .01 * k)
-    for g in b.geoms:
-        g.pos, g.size = np.array(g.pos) * k, np.array(g.size) * k
-    for i, (sx, sy) in enumerate(((-1, -1), (-1, 1), (1, 1), (1, -1))):
-        p = [sx * f.motor_x, sy * f.motor_y, f.motor_z[sx > 0]]
-        drone.geom(f"rotor{i+1}").pos = drone.site(f"thrust{i+1}").pos = p
-        drone.geom(f"rotor{i+1}").size = [f.rotor, f.rotor, .01 * k]
-        a = drone.actuator(f"thrust{i+1}")
-        a.gear = [0, 0, 1, 0, 0, f.yaw * (-1, 1, -1, 1)[i]]
-        a.ctrlrange = [0, 2 * f.thrust]      # 모터 한계는 Flight가 지킨다. 여기서는 지면 효과로 더해지는 힘까지 받는다
-    r = .008 * k
-    for i, (x, y) in enumerate([(1, 1), (1, -1), (-1, 1), (-1, -1)]):
-        x, y = x * f.leg_x, y * f.leg_y
-        b.add_geom(name=f"leg{i}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[x, y, .05 * k, x, y, r - f.leg],
-                   size=[r, 0, 0], mass=.01, rgba=[.1, .1, .1, 1], friction=[1.0, .01, .001])
-    total = sum(g.mass for g in b.geoms if g.mass > 0)
-    for g in b.geoms:
-        if g.mass > 0:
-            g.mass *= f.mass / total
+def add_drone(s, f):
+    """기체 설정 f의 치수와 무게로 드론을 만든다. 무게의 절반은 가운데 몸체, 나머지는 모터 네 곳에 둔다."""
+    G = mujoco.mjtGeom
+    b = s.worldbody.add_body(name="uav", pos=[0, 0, 1])
+    b.add_freejoint()
+    dark, orange = [.13, .14, .17, 1], [.93, .42, .12, 1]
+    b.add_geom(name="uav_body", type=G.mjGEOM_BOX, size=[.55 * f.motor_x, .45 * f.motor_y, .25 * f.leg], mass=.5 * f.mass, rgba=dark)
+    b.add_geom(type=G.mjGEOM_BOX, size=[.4 * f.motor_x, .3 * f.motor_y, .15 * f.leg], pos=[0, 0, .4 * f.leg], rgba=orange, mass=0, contype=0, conaffinity=0)
+    for i, (sx, sy, spin) in enumerate(((-1, -1, -1), (-1, 1, 1), (1, 1, -1), (1, -1, 1))):
+        x, y = sx * f.motor_x, sy * f.motor_y
+        b.add_geom(type=G.mjGEOM_CAPSULE, fromto=[0, 0, 0, x, y, 0], size=[.07 * f.motor_x, 0, 0], mass=0, contype=0, conaffinity=0, rgba=dark)
+        b.add_geom(name=f"uav_rotor{i+1}", type=G.mjGEOM_ELLIPSOID, size=[f.rotor, f.rotor, .05 * f.rotor], pos=[x, y, f.motor_z],
+                   mass=.12 * f.mass, rgba=[.35, .40, .48, .45])
+        b.add_site(name=f"uav_thrust{i+1}", pos=[x, y, f.motor_z], group=5)
+        a = s.add_actuator(name=f"uav_thrust{i+1}", target=f"uav_thrust{i+1}", trntype=mujoco.mjtTrn.mjTRN_SITE)
+        a.gear = [0, 0, 1, 0, 0, spin * f.yaw]
+        a.ctrllimited, a.ctrlrange = True, [0, 2 * f.thrust]      # 모터 한계는 Flight가 지킨다. 여기서는 지면 효과로 더해지는 힘까지 받는다
+        r = .06 * f.leg_xy
+        b.add_geom(name=f"uav_leg{i}", type=G.mjGEOM_CAPSULE, fromto=[sx * f.leg_xy, sy * f.leg_xy, 0, sx * f.leg_xy, sy * f.leg_xy, r - f.leg],
+                   size=[r, 0, 0], mass=.005 * f.mass, rgba=dark, friction=[1.0, .005, .0001])
+    b.add_camera(name="uav_down", pos=[0, 0, -f.cam], quat=[1, 0, 0, 0], fovy=FOVY)
 
 
 def build(f=AIRFRAME):
     G = mujoco.mjtGeom
-    s = mujoco.MjSpec.from_file(os.path.join(HERE, "models/universal_robots_ur5e/ur5e.xml"))
-    drone = mujoco.MjSpec.from_file(os.path.join(HERE, "models/skydio_x2/x2.xml"))
-    for spec in (s, drone):
-        for key in list(spec.keys):
-            spec.delete(key)
-    for spec in (s, drone):
-        spec.option.timestep, spec.option.density, spec.option.viscosity = .002, 1.225, 1.8e-5
-    s.stat.extent, s.stat.center = 2.0, [0, 0, 0.6]
-    s.visual.map.znear = 0.005
+    s = mujoco.MjSpec.from_file(os.path.join(HERE, ARM_XML))
+    s.option.timestep, s.option.density, s.option.viscosity = .002, 1.225, 1.8e-5
+    s.stat.extent, s.stat.center = .7, [.2, 0, 0.2]
+    s.visual.map.znear = 0.003
     s.visual.global_.offwidth, s.visual.global_.offheight = 1920, 1080
     s.visual.quality.shadowsize = 8192
     s.visual.headlight.ambient = [.38, .38, .40]
     s.visual.headlight.diffuse = [.22, .22, .22]
     s.visual.headlight.specular = [.05, .05, .05]
-    s.visual.map.fogstart, s.visual.map.fogend = 2.5, 9.
-    s.visual.map.shadowclip = 1.5
+    s.visual.map.fogstart, s.visual.map.fogend = 4, 14.
+    s.visual.map.shadowclip = 5.
     s.visual.rgba.fog = s.visual.rgba.haze = [.84, .88, .92, 1]
 
     T = mujoco.mjtTexture
@@ -94,29 +89,32 @@ def build(f=AIRFRAME):
     tex = s.add_texture(name="pad", type=T.mjTEXTURE_2D, width=1200, height=1200, nchannel=3)
     tex.data = pad_image().tobytes()
     R = mujoco.mjtTextureRole.mjTEXROLE_RGB
-    m = s.add_material(name="floor", texrepeat=[2, 2], texuniform=True, specular=.1, shininess=.1); m.textures[R] = "floor"
+    m = s.add_material(name="floor", texrepeat=[8, 8], texuniform=True, specular=.1, shininess=.1); m.textures[R] = "floor"
     m = s.add_material(name="pad"); m.textures[R] = "pad"
 
     w = s.worldbody
-    w.add_geom(type=G.mjGEOM_PLANE, size=[0, 0, .05], material="floor")
+    w.add_geom(type=G.mjGEOM_PLANE, size=[0, 0, .05], pos=[0, 0, -.012], material="floor")
     w.add_light(pos=[1, -1, 5], dir=[-.3, .25, -1], diffuse=[.62, .60, .56], specular=[.2, .2, .2],
                 type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
-    # 받침대: 바닥판, 기둥, 윗판
-    for h, r, z, c in ((.012, .24, .012, .20), (.125, .095, .149, .32), (.013, .125, .287, .20)):
-        w.add_geom(type=G.mjGEOM_CYLINDER, size=[r, h, 0], pos=[0, 0, z], rgba=[c, c*1.04, c*1.1, 1])
-    s.body("base").pos = [0, 0, .30]
-    for b in s.bodies:
-        if b.name != "world":
-            b.gravcomp = 1          # 실제 UR 제어기처럼 팔 무게를 스스로 보상
+    # 집게를 떼고 그 자리에 패드를 단다
+    s.delete(s.body("moving_jaw_so101_v1"))
+    hand = s.body("gripper")
+    for g in list(hand.geoms):
+        s.delete(g)
+    for g in [g for g in s.geoms if g.classname.name == "collision"]:       # 충돌용 메시는 쓰지 않는다
+        s.delete(g)
+    hand.mass, hand.explicitinertial = 0, False
+    for g in s.geoms:
+        g.contype = g.conaffinity = 0 if g.type == G.mjGEOM_MESH else 1
+    for j in JOINTS:
+        s.joint(j).damping, s.joint(j).armature, s.joint(j).frictionloss = [SERVO_DAMP, 0, 0], .028, .052
+        a = s.actuator(j)
+        a.gainprm[0], a.biasprm[1], a.biasprm[2], a.forcerange = SERVO_KP, -SERVO_KP, 0, [-SERVO_MAX, SERVO_MAX]
+    w.add_geom(type=G.mjGEOM_BOX, size=[.08, .09, .006], pos=[.01, 0, -.006], rgba=[.36, .30, .24, 1], contype=0, conaffinity=0)
 
-    pad = s.body("wrist_3_link").add_body(name="pad", pos=[0, .1, 0], quat=[-1, 1, 0, 0], gravcomp=1)
-    pad.add_geom(type=G.mjGEOM_CYLINDER, size=[.05, .02, 0], pos=[0, 0, .02], mass=.1, rgba=[.3, .3, .3, 1])
-    pad.add_geom(name="pad", type=G.mjGEOM_BOX, size=[PAD_HALF, PAD_HALF, .006], pos=[0, 0, .044],
-                 mass=.9, material="pad", friction=[1.0, .01, .001])
-    pad.add_site(name="pad_top", pos=[0, 0, .05])
-
-    b = drone.body("x2")
-    fit(drone, f)
-    b.add_camera(name="down", pos=[0, 0, -f.cam], quat=[1, 0, 0, 0], fovy=FOVY)
-    s.attach(drone, prefix="uav_", frame=w.add_frame())
+    pad = hand.add_body(name="pad", pos=[.045, 0, -.03], quat=PAD_QUAT)      # 손목에서 3cm 앞, 4.5cm 위
+    pad.add_geom(type=G.mjGEOM_BOX, size=[.02, .012, .020], pos=[0, 0, -.022], mass=.15 * PAD_MASS, rgba=[.25, .26, .29, 1], contype=0, conaffinity=0)
+    pad.add_geom(name="pad", type=G.mjGEOM_BOX, size=[PAD_HALF, PAD_HALF, .002], mass=.85 * PAD_MASS, material="pad", friction=[1.0, .005, .0001])
+    pad.add_site(name="pad_top", pos=[0, 0, .002], group=5)      # 화면에는 그리지 않는다
+    add_drone(s, f)
     return s.compile()

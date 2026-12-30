@@ -11,8 +11,8 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from drone import Vision
-from airframe import AIRFRAME
-from scene import IMG_H, IMG_W, build
+from hardware import AIRFRAME
+from scene import HERE, IMG_H, IMG_W, build
 
 W, H, FPS = 1920, 1080, 30
 FONTS = ["/usr/share/fonts/truetype/nanum/NanumSquareB.ttf", "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
@@ -118,15 +118,15 @@ def _chunk(a):
         d.qpos[:] = x["qpos"]; mujoco.mj_forward(m, d)
         gap = np.linalg.norm(sd[k] - sp[k])
         if slow:
-            cam.lookat[:] = sp[k] + [0, 0, .10]
-            cam.distance, cam.elevation, cam.azimuth = 1.55, -9, 128 + 10 * (x["t"] - log[0]["t"]) % 360
+            cam.lookat[:] = sp[k] + [0, 0, .03]
+            cam.distance, cam.elevation, cam.azimuth = .60, -9, 128 + 10 * (x["t"] - log[0]["t"]) % 360
         else:
-            cam.lookat[:] = .62 * sp[k] + .38 * sd[k] + [0, 0, -.05]
-            cam.distance, cam.elevation, cam.azimuth = 2.5 + .75 * gap, -13, 128 + 3.0 * x["t"]
+            cam.lookat[:] = .62 * sp[k] + .38 * sd[k] + [0, 0, -.06]
+            cam.distance, cam.elevation, cam.azimuth = .95 + .75 * gap, -13, 128 + 3.0 * x["t"]
         main.update_scene(d, camera=cam)
         if not slow and x["state"] != "착지":
             s = slice(max(0, k - int(1.6 / dt)), k + 1, max(int(.04 / dt), 1))
-            add_trail(main.scene, drone[s] + [0, 0, .05], (.15, .50, .95), .006)
+            add_trail(main.scene, drone[s], (.15, .50, .95), .0025)
         img = main.render()
         pip = None
         if not slow:
@@ -160,8 +160,8 @@ def save(path, scenes, jobs=None):
 if __name__ == "__main__":
     import sim
     scenes = []
-    for motion, speed, seed in (("static", 0., 2), ("circle", .5, 1), ("random", .7, 0)):
-        r = sim.run(motion, speed, seed)
+    for motion, speed, seed in (("static", 0., 2), ("circle", .2, 1), ("random", .3, 0)):
+        r = sim.run(motion, speed, seed, policy=os.path.join(HERE, "policy_joint.npz"), catch=True)
         print(motion, speed, "성공" if r["ok"] else "실패", f"중심 오차 {r['offset']*100:.1f}cm")
         scenes.append(dict(log=r["log"], motion=motion, speed=speed))
     save(sys.argv[1] if len(sys.argv) > 1 else "demo.mp4", scenes)
