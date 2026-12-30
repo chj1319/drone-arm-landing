@@ -3,11 +3,10 @@ import os
 import cv2
 import mujoco
 import numpy as np
-from hardware import AIRFRAME, ARM_XML, JOINTS, L, PAD_HALF, PAD_MASS, SERVO_DAMP, SERVO_KP, SERVO_MAX
+from hardware import AIRFRAME, ARM_XML, CAM_FOVY, CAM_POS, JOINTS, L, PAD_HALF, PAD_MASS, SERVO_DAMP, SERVO_KP, SERVO_MAX
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RIM = .1 * PAD_HALF        # 패드 테두리 띠의 폭 [m]
-IMG_W, IMG_H, FOVY = 640, 480, 90.0
 
 # 마커 id -> (중심 x, 중심 y, 한 변). 멀리서는 큰 것 4개, 가까이서는 가운데 작은 것을 본다.
 MARKERS = {i: (x * L, y * L, s * L) for i, (x, y, s) in enumerate(
@@ -23,6 +22,9 @@ def marker_corners(i):
 
 
 PAD_QUAT = [0, .70710678, 0, .70710678]     # 패드 좌표축: x는 손목 쪽, z는 위
+
+
+DRONE_TAG = 5              # 드론 윗면 마커의 id
 
 
 def pad_image(px=1200):
@@ -62,7 +64,14 @@ def add_drone(s, f):
         r = .06 * f.leg_xy
         b.add_geom(name=f"uav_leg{i}", type=G.mjGEOM_CAPSULE, fromto=[sx * f.leg_xy, sy * f.leg_xy, 0, sx * f.leg_xy, sy * f.leg_xy, r - f.leg],
                    size=[r, 0, 0], mass=.005 * f.mass, rgba=dark, friction=[1.0, .005, .0001])
-    b.add_camera(name="uav_down", pos=[0, 0, -f.cam], quat=[1, 0, 0, 0], fovy=FOVY)
+    n = 40                      # 마커 한 칸의 픽셀. 바깥 한 칸은 흰 여백이다
+    img = np.full((8 * n, 8 * n), 255, np.uint8)
+    img[n:-n, n:-n] = cv2.aruco.generateImageMarker(DICT, DRONE_TAG, 6 * n)
+    tex = s.add_texture(name="tag", type=mujoco.mjtTexture.mjTEXTURE_2D, width=8 * n, height=8 * n, nchannel=3)
+    tex.data = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB).tobytes()
+    s.add_material(name="tag").textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "tag"
+    h = f.tag * 8 / 6 / 2
+    b.add_geom(name="uav_tag", type=G.mjGEOM_BOX, size=[h, h, .0005], pos=[0, 0, f.top - .0005], material="tag", mass=0, contype=0, conaffinity=0)
 
 
 def build(f=AIRFRAME):
@@ -93,6 +102,7 @@ def build(f=AIRFRAME):
     m = s.add_material(name="pad"); m.textures[R] = "pad"
 
     w = s.worldbody
+    w.add_camera(name="webcam", pos=CAM_POS, quat=[.70710678, 0, 0, -.70710678], fovy=CAM_FOVY)      # 화면 오른쪽이 -y
     w.add_geom(type=G.mjGEOM_PLANE, size=[0, 0, .05], pos=[0, 0, -.012], material="floor")
     w.add_light(pos=[1, -1, 5], dir=[-.3, .25, -1], diffuse=[.62, .60, .56], specular=[.2, .2, .2],
                 type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)

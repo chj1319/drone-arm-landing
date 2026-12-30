@@ -20,6 +20,7 @@ class Quiet:
     """난수 발생기 흉내: 정규 잡음은 0, 나머지는 원래대로."""
     def __init__(self, rng): self.rng = rng
     def normal(self, loc=0., scale=1., size=None): return np.zeros(3 if size is None else size)
+    def uniform(self, lo=0., hi=1.): return .5 if hi == 1. else lo          # 지연은 흔들리지 않고, 사라지는 신호도 없다
     def __getattr__(self, k): return getattr(self.rng, k)
 
 
@@ -33,20 +34,22 @@ def cpu_flight(job):
     kind, speed, seed, policy, catch = job
     s = Sim(fast=True, catch=catch, frame=FRAMES[seed % len(FRAMES)]); s.reset(kind, speed, seed)
     s.rng, s.eye_rng = Quiet(s.rng), Quiet(s.eye_rng)
-    s.mail, s.frames, s.calls = OnTime(), OnTime(), OnTime()
+    s.mail, s.frames, s.calls, s.orders = OnTime(), OnTime(), OnTime(), OnTime()
     a = s.path
-    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), bias=s.bias, start=s.d.qpos[s.q0:s.q0+3].copy(),
+    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), bias=s.bias, cam_late=s.cam_late, wifi_late=s.wifi_late, guess=s.guess, start=s.d.qpos[s.q0:s.q0+3].copy(),
                  power=s.power, lag=s.lag, tip=s.tip, breeze=s.breeze)
     brain, act, X, PAD, ST, OB = policy and Policy(policy), None, [], [], [], []
     names = ["접근", "정렬", "하강", "착지"]
     while not s.done:
         if s.n % POLICY_EVERY == 0:
+            s.sense()
             OB.append(observe(s, brain.joint if brain else False)); extra = None
             if brain:
                 out = brain(OB[-1]); act, extra = out[:3], out[3:] if brain.joint else None
             if catch:
                 s.ask_arm(extra)
-        s.tick(act)
+            s.think(act)
+        s.tick()
         X.append(s.d.xpos[s.bid].copy()); PAD.append(s.d.site_xpos[s.arm.site].copy()); ST.append(names.index(s.pilot.state))
     r = s.result(); r.pop("log")
     return start, np.array(X), np.array(PAD), np.array(ST), np.array(OB), r
@@ -72,15 +75,14 @@ def torch_policy(path, device):
 def load(g, starts):
     """CPU 비행들의 시작 조건을 GPU 쪽에 그대로 넣는다."""
     import gpu_sim, torch, warp as wp
-    g.reset()
+    g._reset(1)
     s, q, x = g.S.numpy(), g.d.qpos.numpy(), g.d.xpos.numpy()
     for i, a in enumerate(starts):
         s["kind"][i], s["speed"][i] = gpu_sim.KINDS.index(a["kind"]), a["speed"]
-        for k in ("c", "ph", "w", "bias", "power", "lag", "tip", "breeze"):
+        for k in ("c", "ph", "w", "bias", "power", "lag", "tip", "breeze", "cam_late", "wifi_late", "guess"):
             s[k][i] = a[k]
-        s["p"][i] = a["start"] + a["bias"]
         q[i, g.cpu.q0:g.cpu.q0+3] = x[i, g.cpu.bid] = a["start"]
-    g.S.assign(s); g.d.qpos.assign(q); g.d.xpos.assign(x); g._observe()
+    g.S.assign(s); g.d.qpos.assign(q); g.d.xpos.assign(x)
 
 
 def compare(policy, pool, seeds, catch):
@@ -93,9 +95,10 @@ def compare(policy, pool, seeds, catch):
     n = max(len(c[1]) for c in cpu); X, PAD, ST, OB = [], [], [], []
     for i in range(n):
         if i % POLICY_EVERY == 0:
-            g._observe(); OB.append(g.obs.cpu().numpy())
+            g._sense(); g._observe(); OB.append(g.obs.cpu().numpy())
             if brain:
                 g.act.copy_(brain(g.obs))
+            g._think()
         g.tick()
         X.append(g.d.xpos.numpy()[:, g.cpu.bid]); PAD.append(g.d.site_xpos.numpy()[:, g.cpu.arm.site]); ST.append(g.S.numpy()["state"])
     X, PAD, ST, OB, end = np.array(X), np.array(PAD), np.array(ST), np.array(OB), g.states()

@@ -13,7 +13,7 @@ def observe(s, joint=False):
     x = np.clip(np.r_[
         (pad[:2] - s.p[:2]) / (.15 * L), (s.p[2] - s.f.leg - pad[2]) / (.4 * L), k.h / (.4 * L),        # 패드까지 거리, 목표 높이
         (vpad - s.v) / .15, vpad / .2, apad / 2., jpad[:2] / 10.,                    # 상대 속도, 패드의 움직임
-        s.R[:2, 2] / .15, k.I[:2] / .2,                                             # 기체 기울기, 바람 보정
+        s.up[:2] / .15, k.I[:2] / .2,                                             # 기체 기울기, 바람 보정
         min(t - k.last_seen, 1.), k.state == "하강", k.commit, k.t_gate is not None, # 마커를 본 지 얼마나 됐나, 단계
         min(k.aborts, 4) / 4, t / s.tmax], -5, 5)
     return np.r_[x, s.hear_arm()] if joint else x
