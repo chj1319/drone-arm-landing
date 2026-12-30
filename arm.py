@@ -49,6 +49,38 @@ class Arm:
         return self.d.site_xpos[self.site].copy(), self.jp[:, :6] @ self.d.qvel[:6]
 
 
+class Catch:
+    """드론이 낮게 내려왔을 때 패드를 정해진 궤적에서 조금 벗어나게 움직여 받아 준다.
+
+    벗어나는 거리, 속도, 가속도에 한계가 있어서 패드를 완전히 멈추지는 못한다.
+    """
+    RANGE = np.array([.12, .12, .05])      # 궤적에서 벗어날 수 있는 거리 [m]
+    SPEED, ACC = 1., 8.                    # 벗어나는 속도 [m/s], 가속도 [m/s^2]
+    LOW, HIGH = .8, 1.2                    # 드론이 LOW 아래로 내려오면 돕기 시작하고, HIGH 위로 올라가면 그만둔다 [m]
+    SHRINK, RAMP = .6, 1.                  # 궤적을 줄이는 비율, 다 줄이는 데 걸리는 시간 [s]
+
+    def __init__(self):
+        self.o, self.v, self.mid, self.gain = np.zeros(3), np.zeros(3), HOME.copy(), 0.
+
+    def watch(self, p, dt):
+        """궤적의 가운데(최근 1초쯤의 평균 위치)를 계속 기억해 둔다."""
+        self.mid += (p - self.mid) * dt
+
+    def rule(self, p, v, on, dt):
+        """단순 규칙: 궤적을 가운데 쪽으로 줄여 흔들림을 절반 아래로 낮춘다. 갑자기 바꾸면 드론이 놀라므로 1초에 걸쳐 늘린다."""
+        self.gain = min(max(self.gain + (dt if on else -dt) / self.RAMP, 0.), 1.)
+        k = self.SHRINK * self.gain
+        return -k * v + 5. * (-k * (p - self.mid) - self.o)
+
+    def step(self, want, dt):
+        room = np.sqrt(2 * self.ACC * np.maximum(self.RANGE - np.sign(want) * self.o, 0))     # 한계 앞에서 멈출 수 있는 속도
+        want = np.clip(want, -self.SPEED, self.SPEED)
+        want = np.sign(want) * np.minimum(np.abs(want), room)
+        self.v = self.v + np.clip(want - self.v, -self.ACC * dt, self.ACC * dt)
+        o = np.clip(self.o + self.v * dt, -self.RANGE, self.RANGE)
+        self.v, self.o = (o - self.o) / dt, o
+
+
 class Motion:
     """패드 궤적. speed는 최고 속도 [m/s]."""
     def __init__(self, kind, speed, rng):

@@ -16,7 +16,7 @@ if sys.platform.startswith("linux") and "DISPLAY" not in os.environ:
     os.environ.setdefault("MUJOCO_GL", "egl")
 import mujoco
 import numpy as np
-from arm import HOME, Arm, Motion
+from arm import HOME, Arm, Catch, Motion
 from drone import Flight, Pilot, Vision
 from scene import IMG_H, IMG_W, LEG_Z, PAD_HALF, build
 
@@ -31,7 +31,8 @@ class Sim:
 
     fast=True면 카메라 화면을 그리지 않고, 실제 인식기에서 잰 만큼 오차를 섞은 패드 위치를 드론에 준다(학습용).
     """
-    def __init__(self, link=True, wind=.3, tmax=20., hold=4., fast=False):
+    def __init__(self, link=True, wind=.3, tmax=20., hold=4., fast=False, catch=False):
+        self.catch_on = catch               # 팔이 착지를 도울지
         self.link, self.wind, self.tmax, self.hold, self.fast = link, wind, tmax, hold, fast
         self.m = m = build(); self.d = mujoco.MjData(m)
         self.dt, self.bid = m.opt.timestep, m.body("uav_x2").id
@@ -54,6 +55,8 @@ class Sim:
         self.gust, self.mail, self.frames, self.log, self.verr = np.zeros(3), [], [], [], []
         self.thrust = np.full(4, self.fly.mass * 9.81 / 4)
         self.n, self.t_land, self.land, self.crashed, self.done = 0, None, {}, False, False
+        self.catch, self.arm_info, self.calls, self.call = Catch(), np.zeros(9), [], None
+        self.low = False
         self.p = d.xpos[self.bid] + self.bias
         self.v, self.R = np.zeros(3), np.eye(3)
 
@@ -69,12 +72,40 @@ class Sim:
         self.cam.update_scene(self.d, camera="uav_down")
         return self.eye(self.cam.render())
 
+    def move_arm(self, t, dt):
+        """패드의 다음 목표. 팔이 돕는 모드에서는 드론이 무선으로 보낸 요청에 맞춰 궤적에서 조금 벗어난다."""
+        p, v = self.path(t, self.t_land)
+        if self.catch_on:
+            while self.calls and self.calls[0][0] <= t:
+                self.call = self.calls.pop(0)[1]
+            self.catch.watch(p, dt)
+            on = self.call is not None if self.t_land is None else t < self.t_land + .8
+            want = self.catch.rule(p, v, on, dt)
+            if self.t_land is None and on:
+                want = want + self.call
+            self.catch.step(want, dt)
+            p, v = p + self.catch.o, v + self.catch.v
+        self.arm.track(p, v, dt)
+
+    def ask_arm(self, extra=None):
+        """드론 -> 팔: 낮게 내려왔으니 도와 달라는 요청과, 추가로 바라는 패드 속도(20ms 뒤 도착)."""
+        k = self.pilot
+        gap = self.p - k.kf.x[0]
+        self.low = k.state in ("정렬", "하강") and gap[2] + LEG_Z < (Catch.HIGH if self.low else Catch.LOW)
+        self.calls.append((self.d.time + LINK_DELAY, (np.zeros(3) if extra is None else extra) if self.low else None))
+
+    def hear_arm(self):
+        """팔 -> 드론: 팔이 얼마나 벗어나 있는지와 원래 궤적의 속도. 한 번 전(20ms 전)에 보낸 값을 받는다."""
+        old = self.arm_info
+        self.arm_info = np.r_[self.catch.o / Catch.RANGE, self.catch.v / Catch.SPEED, self.path(self.d.time, self.t_land)[1] / .7]
+        return old
+
     def tick(self, act=None):
         """물리 한 단계. act는 착륙 판단에 더할 보정값 [수평 가속도 x, y, 하강 속도]."""
         d, dt, rng, pilot, bid, v0, n = self.d, self.dt, self.rng, self.pilot, self.bid, self.v0, self.n
         t = d.time
         if n % 5 == 0:                      # 팔 100Hz
-            self.arm.track(*self.path(t, self.t_land), 5 * dt)
+            self.move_arm(t, 5 * dt)
         R = self.R = d.xmat[bid].reshape(3, 3).copy()
         p = self.p = d.xpos[bid] + self.bias + rng.normal(0, .01, 3)
         v = self.v = d.qvel[v0:v0+3] + rng.normal(0, .03, 3)
@@ -144,10 +175,10 @@ class Sim:
 _sims = {}
 
 
-def run(motion="static", speed=.3, seed=0, link=True, view=False, tmax=20., wind=.3, fast=False, policy=None):
-    """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로."""
-    key = (link, wind, tmax, fast)
-    s = _sims.get(key) or _sims.setdefault(key, Sim(link, wind, tmax, fast=fast))   # 장면을 한 번만 만든다
+def run(motion="static", speed=.3, seed=0, link=True, view=False, tmax=20., wind=.3, fast=False, policy=None, catch=False):
+    """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로, catch=True면 팔이 착지를 돕는다."""
+    key = (link, wind, tmax, fast, catch)
+    s = _sims.get(key) or _sims.setdefault(key, Sim(link, wind, tmax, fast=fast, catch=catch))   # 장면을 한 번만 만든다
     s.reset(motion, speed, seed)
     brain = None
     if policy:
@@ -159,8 +190,12 @@ def run(motion="static", speed=.3, seed=0, link=True, view=False, tmax=20., wind
         from mujoco import viewer as mjviewer
         viewer = mjviewer.launch_passive(s.m, s.d); wall = time.time()
     while not s.done:
-        if brain and s.n % POLICY_EVERY == 0:
-            act = brain(observe(s))
+        if s.n % POLICY_EVERY == 0:
+            extra = None
+            if brain:
+                out = brain(observe(s, brain.joint)); act, extra = out[:3], out[3:] if brain.joint else None
+            if catch:
+                s.ask_arm(extra)
         s.tick(act)
         if viewer:
             if not viewer.is_running():
@@ -190,10 +225,11 @@ if __name__ == "__main__":
     a.add_argument("--no-link", action="store_true", help="팔이 위치를 알려 주지 않고 카메라만 사용")
     a.add_argument("--wind", type=float, default=.3, help="바람 힘의 표준편차 [N]")
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용(빠름)")
+    a.add_argument("--catch", action="store_true", help="드론이 낮게 내려오면 팔이 패드를 조금 움직여 받아 준다")
     a.add_argument("--policy", help="학습한 보정값 파일(.npz)")
     a.add_argument("--video"); a.add_argument("--view", action="store_true")
     o = a.parse_args()
-    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy)
+    kw = dict(motion=o.motion, speed=o.speed, link=not o.no_link, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch)
     if o.trials:
         rs = trials(o.trials, o.jobs, **kw)
         for r in rs:

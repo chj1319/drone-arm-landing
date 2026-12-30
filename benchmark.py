@@ -16,7 +16,7 @@ def job(kw):
     return r
 
 
-LINK = [("static", 0.)] + [(m, s) for m in ("circle", "random") for s in (.3, .5, .7)] + [("random", 1.)]
+LINK = [("static", 0.)] + [(m, s) for m in ("circle", "random") for s in (.3, .5, .7)] + [("random", 1.), ("random", 1.3)]
 NO_LINK = [("static", 0.), ("circle", .3), ("random", .3)]       # 통신 없는 조건은 느린 속도만
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -25,11 +25,12 @@ if __name__ == "__main__":
     a.add_argument("--policy", help="학습한 보정값 파일. 통신이 있는 조건에만 쓴다")
     a.add_argument("--seed", type=int, default=0, help="첫 seed")
     a.add_argument("--only", help="쉼표로 구분한 조건만. 예: random1.0,circle0.7")
+    a.add_argument("--catch", action="store_true", help="팔이 착지를 돕는다")
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용")
     o = a.parse_args()
     cases = [(m, s, l) for l, cs in ((True, LINK), (False, () if o.policy else NO_LINK)) for m, s in cs
              if not o.only or f"{m}{s}" in o.only.split(",")]
-    todo = [dict(motion=m, speed=s, link=l, seed=o.seed + k, fast=o.fast, policy=o.policy) for m, s, l in cases for k in range(o.n)]
+    todo = [dict(motion=m, speed=s, link=l, seed=o.seed + k, fast=o.fast, policy=o.policy, catch=o.catch) for m, s, l in cases for k in range(o.n)]
     with get_context("spawn").Pool(o.jobs) as p:
         res = []
         for r in p.imap(job, todo):
