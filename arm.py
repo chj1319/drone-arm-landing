@@ -21,7 +21,7 @@ class Arm:
         mujoco.mj_kinematics(self.m, self.k)
         mujoco.mj_comPos(self.m, self.k)
         R = self.k.site_xmat[self.site].reshape(3, 3)
-        e_r = .5 * sum(np.cross(R[:, i], np.eye(3)[:, i]) for i in range(3))
+        e_r = .5 * np.array([R[1, 2] - R[2, 1], R[2, 0] - R[0, 2], R[0, 1] - R[1, 0]])      # 기울기 오차
         return target - self.k.site_xpos[self.site], e_r
 
     def _dq(self, vec, damp=1e-3):
@@ -59,7 +59,7 @@ class Motion:
         if kind == "random":       # 세 축으로 불규칙하게(사인파 합)
             self.w = rng.uniform(.6, 1.4, 3)
             t = np.linspace(0, 60, 6000)
-            vmax = np.max(np.linalg.norm([self._raw(x)[1] for x in t], axis=1))
+            vmax = np.max(np.linalg.norm(self._raw(t[:, None])[1], axis=1))
             self.w = self.w * speed / vmax
 
     def _raw(self, t):

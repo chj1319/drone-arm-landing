@@ -1,4 +1,5 @@
 """드론: 마커 인식, 패드 위치·속도 추정, 비행 제어, 착륙 순서."""
+from math import hypot, sqrt
 import cv2
 import mujoco
 import numpy as np
@@ -9,6 +10,9 @@ KR, KW = 300., 30.             # 자세 제어 이득
 ATT_LAG = KW / KR + .03        # 자세와 모터가 명령을 따라가는 지연 [s]
 F = IMG_H / 2 / np.tan(np.radians(FOVY / 2))
 K = np.array([[F, 0, (IMG_W - 1) / 2], [0, F, (IMG_H - 1) / 2], [0, 0, 1.]])
+CORNERS = np.array([marker_corners(i) for i in MARKERS])     # 마커 5개 x 모서리 4개 x 3
+ACC_LO, ACC_HI, GRAVITY = np.array([-8., -8., -5.]), np.array([8., 8., 6.]), np.array([0., 0., G])
+RATE = np.array([4., 4., 1.])      # 최대 회전 속도 [rad/s]
 R_BC = np.diag([1., -1., -1.])     # OpenCV 카메라 좌표 -> 드론 몸체 좌표
 
 
@@ -41,6 +45,22 @@ class Vision:
         return R_BC @ tv.ravel() + [0, 0, CAM_Z]
 
 
+    @staticmethod
+    def imitate(x, R, pad, R_pad, rng):
+        """화면을 그리지 않고 __call__의 결과를 흉내 낸다. 마커 하나가 화면에 온전히 들어오면 보인 것으로 친다.
+
+        오차 크기는 실제 인식 결과 4,877장에서 잰 값에 맞췄다(높이 1.25m에서 약 2.5mm).
+        """
+        c = (pad + CORNERS @ R_pad.T - x) @ R - [0, 0, CAM_Z]
+        z = -c[..., 2]
+        inside = (z > .005) & (F * np.abs(c[..., 0]) < (IMG_W / 2 - 2) * z) & (F * np.abs(c[..., 1]) < (IMG_H / 2 - 2) * z)
+        if not inside.all(axis=1).any():
+            return None
+        rel = R.T @ (pad - x)
+        h = CAM_Z - rel[2]
+        return rel + rng.normal(0, .0002 + .0012 * h**3, 3) - [0, 0, .004 * h**2]
+
+
 class PadFilter:
     """축마다 [위치, 속도, 가속도, 가속도 변화율]을 추정하는 칼만 필터."""
     def __init__(self, snap):
@@ -66,6 +86,16 @@ class PadFilter:
         self.update([0, 1, -delay, delay**2/2], z, sigma)
 
 
+def clamp(x, lo, hi):
+    """np.clip과 같다. 초당 500번 부르는 곳에서는 이쪽이 몇 배 빠르다."""
+    return np.minimum(np.maximum(x, lo), hi)
+
+
+def cross(a, b):
+    """np.cross와 같지만 3차원 벡터 하나에는 훨씬 빠르다."""
+    return np.array([a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]])
+
+
 class Flight:
     """목표 가속도 -> 자세 -> 모터 4개 추력."""
     def __init__(self, m):
@@ -82,20 +112,22 @@ class Flight:
         self.act = [m.actuator(f"uav_thrust{i+1}").id for i in range(4)]
 
     def __call__(self, acc, R, omega):
-        f = self.mass * (np.clip(acc, [-5, -5, -5], [5, 5, 6]) + [0, 0, G])
-        z = f / np.linalg.norm(f)
-        y = np.cross(z, [1, 0, 0]); y /= np.linalg.norm(y)
-        Rd = np.column_stack([np.cross(y, z), y, z])
-        E = Rd.T @ R - R.T @ Rd
-        eR = .5 * np.array([E[2, 1], E[0, 2], E[1, 0]])
-        rate = np.clip(-KR / KW * eR, [-4, -4, -1], [4, 4, 1])
-        tau = self.J @ (KW * (rate - omega)) + np.cross(omega, self.J @ omega)
+        f = self.mass * (clamp(acc, ACC_LO, ACC_HI) + GRAVITY)
+        f[:2] *= min(1., .9 * f[2] / max(hypot(f[0], f[1]), 1e-6))      # 42도보다 더 기울이지 않는다
+        z = f / sqrt(f @ f)
+        n = hypot(z[1], z[2])
+        y = np.array([0., z[2] / n, -z[1] / n])
+        M = np.array([cross(y, z), y, z]) @ R            # 목표 자세와 지금 자세의 차이
+        eR = .5 * np.array([M[2, 1] - M[1, 2], M[0, 2] - M[2, 0], M[1, 0] - M[0, 1]])
+        rate = clamp(-KR / KW * eR, -RATE, RATE)
+        tau = self.J @ (KW * (rate - omega)) + cross(omega, self.J @ omega)
         # 모터 한계(0~13N)를 넘으면 회전력을 비율대로 줄여 기체가 뒤집히지 않게 한다
-        lift = self.Ainv @ [np.clip(f @ R[:, 2], 4, 44), 0, 0, 0]
-        for part in (self.Ainv @ [0, tau[0], tau[1], 0], self.Ainv @ [0, 0, 0, tau[2]]):
+        A = self.Ainv
+        lift = A[:, 0] * min(max(f @ R[:, 2], .8 * f[2], 4), 44)      # 방향을 바꾸는 동안에도 높이를 지킬 힘은 남긴다
+        for part in (A[:, 1] * tau[0] + A[:, 2] * tau[1], A[:, 3] * tau[2]):
             room = np.where(part > 0, 13 - lift, lift) / np.maximum(np.abs(part), 1e-9)
             lift = lift + part * min(1., room.min())
-        return np.clip(lift, 0, 13)
+        return clamp(lift, 0, 13)
 
 
 class Pilot:
@@ -103,66 +135,88 @@ class Pilot:
     HOVER = 1.3     # 패드 위 대기 높이 [m]
     GATE = .15      # 이 높이에서 패드가 덜 급하게 움직이는 순간을 기다린다 [m]
     CALM = 1.8      # 내려앉아도 되는 패드 가속도 [m/s^2]. 기체 기울기 약 10도
+    WAIT = 5.       # 이만큼 기다려도 기회가 없으면, 그동안 본 가장 덜 급한 순간을 노린다 [s]
+    CALM_MAX = 4.   # 그래도 이보다 급하면 내려앉지 않는다 [m/s^2]
 
     def __init__(self, link):
-        self.kf, self.link = PadFilter(20. if link else 8.), link
+        self.kf, self.link = PadFilter(20. if link else 2.), link
         self.state, self.t_state, self.h = "접근", 0., self.HOVER
         self.last_seen, self.I, self.aborts = -9., np.zeros(3), 0
-        self.commit, self.t_gate = False, None
+        self.commit, self.t_gate, self.calmest, self.late = False, None, 9., False
 
     def go(self, s, t):
         if s != self.state:
             self.state, self.t_state = s, t
 
-    def step(self, t, dt, p, v, touching):
-        """p, v: 드론 자신이 추정한 위치·속도. 반환: 목표 가속도 또는 None(모터 정지)."""
+    def step(self, t, dt, p, v, touching, act=None):
+        """p, v: 드론 자신이 추정한 위치·속도. 반환: 목표 가속도 또는 None(모터 정지).
+
+        act: 학습한 보정값 [수평 가속도 x, y (m/s^2), 추가 하강 속도 (m/s)]. 접근 단계에서는 쓰지 않는다.
+        """
         self.kf.predict(dt)
         pad, vpad, apad, jpad = self.kf.x
         foot = p[2] + LEG_Z - pad[2]
         e = pad[:2] - p[:2]
-        off, dv = np.linalg.norm(e), np.linalg.norm(vpad[:2] - v[:2])
+        off, dv = hypot(*e), hypot(*(vpad[:2] - v[:2]))
         seen = t - self.last_seen < .3
         if self.state == "착지":
             return None
         vz = 0.
+        ready = (.08, .15, .5) if act is None else (.15, .5, .1)     # 하강을 시작할 거리, 속도 차, 대기 시간. 학습한 보정값이 있으면 일찍 맡긴다
         if self.state != "하강":
-            self.commit, self.t_gate = False, None
+            self.commit, self.t_gate, self.calmest = False, None, 9.
         if self.state == "접근":
             self.h = self.HOVER
-            if seen and off < .4:
+            if seen and off < (.4 if act is None else .6):
                 self.go("정렬", t)
         elif self.state == "정렬":
-            self.h += np.clip(self.HOVER - self.h, -.5*dt, .5*dt)
+            self.h += min(max(self.HOVER - self.h, -.5*dt), .5*dt)
             if not seen and t - self.last_seen > 1.5:
                 self.go("접근", t)
-            elif seen and off < .08 and dv < .15 and t - self.t_state > .5:
+            elif seen and off < ready[0] and dv < ready[1] and t - self.t_state > ready[2]:
                 self.go("하강", t)
         elif self.state == "하강":
             cone = .07 + .12 * max(foot, 0)       # 낮을수록 엄격한 허용 오차
-            if foot > .12 and (not seen or off > 2 * cone):
+            lost = not seen if foot > .12 else not self.link and t - self.last_seen > .5
+            if not touching and (lost or off > 2 * cone):
                 self.aborts += 1; self.go("정렬", t)
             elif off < cone or foot < .12:
                 if not self.commit and self.h <= self.GATE:
                     self.t_gate = self.t_gate or t
-                    soon = max(np.linalg.norm(apad[:2]), np.linalg.norm(apad[:2] + .25 * jpad[:2]))
-                    self.commit = (off < .06 and soon < self.CALM) or t - self.t_gate > 5
+                    soon = max(hypot(*apad[:2]), hypot(*(apad[:2] + .25 * jpad[:2])))
+                    self.calmest = min(self.calmest, soon)
+                    waited = t - self.t_gate > self.WAIT
+                    limit = min(max(self.CALM, 1.15 * self.calmest), self.CALM_MAX) if waited else self.CALM
+                    self.commit = off < .06 and soon < limit
+                    self.late = bool(self.commit and soon >= self.CALM)      # 기준을 늦춰서 내린 착륙
                 if self.commit or self.h > self.GATE:
-                    rate = .45 if self.h > .5 or (self.commit and np.linalg.norm(apad[:2]) > .8) else .25
+                    rate = .45 if self.h > .5 or (self.commit and hypot(*apad[:2]) > .8) else .25
                     self.h = max(self.h - rate * dt, -.15)
                     vz = -rate
             if touching and foot < .10:
                 self.go("착지", t); return None
-        target = np.r_[pad[:2], pad[2] - LEG_Z + self.h]
-        ep = np.clip(target - p, -.8, .8)
-        ev = vpad + [0, 0, vz] - v
-        if self.state != "접근" and np.linalg.norm(ep) < .3:   # 바람처럼 꾸준한 힘만 천천히 보정
-            self.I = np.clip(self.I + ep * dt, -.4, .4)
-        ff = np.clip(apad, -4, 4) + np.clip(jpad, -15, 15) * ATT_LAG   # 기체가 기우는 시간만큼 앞서 기울인다
+        if act is not None and self.state != "접근":
+            floor = min(2.5 * (off - .17), self.HOVER)       # 안전장치: 패드에서 벗어난 만큼 높이 떠 있게 한다
+            if self.h < floor:
+                self.h, vz = min(self.h + 1.5 * dt, floor), 1.
+            else:
+                low, high = max(min(-.15, self.h), floor), max(self.HOVER, self.h)
+                self.h = min(max(self.h - act[2] * dt, low), high)
+                vz -= act[2]
+        target = pad + [0, 0, self.h - LEG_Z]
+        ep = clamp(target - p, -.8, .8)
+        near = min(max(1.5 - off / .6, 0.), 1.) if self.state == "접근" else 1.    # 멀리서는 패드의 흔들림까지 따라 하지 않는다
+        ev = near * vpad + [0, 0, vz] - v
+        if self.state != "접근" and sqrt(ep @ ep) < .3:   # 바람처럼 꾸준한 힘만 천천히 보정
+            self.I = clamp(self.I + ep * dt, -.4, .4)
+        ff = clamp(apad, -7, 7) + clamp(jpad, -30, 30) * ATT_LAG   # 기체가 기우는 시간만큼 앞서 기울인다
         if self.state == "접근":
-            ep = ep * min(1., .6 / max(np.linalg.norm(ep), 1e-6))      # 멀리서는 초속 1m 정도로 차분하게
-            ev = np.clip(ev, -1.2, 1.2)
-        acc = 10 * ep + 6 * ev + 3.0 * self.I + ff
+            ep = ep * min(1., .6 / max(sqrt(ep @ ep), 1e-6))      # 멀리서는 초속 1m 정도로 차분하게
+            ev = clamp(ev, -1.2, 1.2)
+        acc = 10 * ep + 6 * ev + 3.0 * self.I + near * ff
         if self.commit and foot < .09:        # 닿기 직전에는 기체를 수평에 가깝게 세운다
             cap = 1.2 + 60 * max(off - .06, 0)       # 중심에서 벗어나면 다시 따라가는 쪽을 우선
-            acc[:2] *= min(1., cap / max(np.linalg.norm(acc[:2]), 1e-6))
+            acc[:2] *= min(1., cap / max(hypot(*acc[:2]), 1e-6))
+        if act is not None and self.state != "접근":
+            acc[:2] += act[:2]
         return acc

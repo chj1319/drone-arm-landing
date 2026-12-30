@@ -64,7 +64,7 @@ def hud(img, pip, x, scene, slow):
     lay = Image.new("RGBA", base.size, (0, 0, 0, 0)); d = ImageDraw.Draw(lay)
     white = (255, 255, 255, 225)
     speed = "" if scene["motion"] == "static" else f"최고 초속 {scene['speed']:.1f}m"
-    title = NAMES[scene["motion"]]
+    title = scene.get("title") or NAMES[scene["motion"]]
     f1, f2, f3 = font(46), font(28), font(24)
     width = max(d.textlength(title, f1), 470) + 64
     d.rounded_rectangle((48, 48, 48 + width, 254 if speed else 214), 18, fill=white)

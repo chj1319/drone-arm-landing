@@ -1,0 +1,163 @@
+"""착륙 보정값을 강화학습(PPO)으로 배운다. pip install torch 가 추가로 필요하다.
+
+  python train.py --steps 6000000 --out policy.npz
+
+기존 제어기는 그대로 두고 그 위에 더할 작은 값만 배운다(residual RL). 처음 보정값은 0이라 기존 제어기와 똑같이 난다.
+"""
+import argparse
+import os
+import time
+from collections import deque
+from multiprocessing import get_context
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")      # 프로세스마다 스레드를 여러 개 쓰면 오히려 느리다
+import numpy as np
+from policy import LIMIT, OBS, Policy, observe
+from scene import LEG_Z
+from sim import POLICY_EVERY, Sim
+
+GAMMA, LAM = .995, .95
+ZERO = np.zeros(3)
+
+
+class Env:
+    """50Hz로 보정값을 받는 학습 환경. 접근 단계와 착지 뒤 기다리는 시간은 건너뛴다."""
+    def __init__(self, seed):
+        self.s, self.rng = Sim(tmax=14., hold=1.5, fast=True), np.random.default_rng(seed)
+
+    def reset(self):
+        kind = self.rng.choice(["random", "circle", "static"], p=[.75, .2, .05])
+        self.speed = {"random": self.rng.uniform(.4, 1.1), "circle": self.rng.uniform(.3, .9), "static": 0.}[kind]
+        self.kind = kind
+        self.s.reset(kind, self.speed, int(self.rng.integers(10**6, 2**31)))    # 평가용 seed(0~9999)와 겹치지 않게
+        self._skip()
+        self.phi = self._potential()
+        return observe(self.s)
+
+    def _skip(self):
+        while not self.s.done and self.s.pilot.state in ("접근", "착지"):
+            self.s.tick(ZERO)
+
+    def _potential(self):
+        """패드에 가까울수록 큰 값. 이 값의 변화를 보상에 더해 어느 쪽이 나은지 알려 준다."""
+        e = self.s.d.xpos[self.s.bid] - self.s.d.site_xpos[self.s.arm.site]
+        return -min(np.linalg.norm(e[:2]), 1.) - .5 * np.clip(e[2] + LEG_Z, 0, 1.3)
+
+    def step(self, a):
+        s, a = self.s, np.clip(a, -1, 1)
+        for _ in range(POLICY_EVERY):
+            if s.done or s.pilot.state == "착지":
+                break
+            s.tick(LIMIT * a)
+        self._skip()
+        r = -.001 - .002 * float(a @ a)
+        if not s.done:
+            phi = self._potential()
+            r += GAMMA * phi - self.phi; self.phi = phi
+            return observe(s), r, False, None
+        r -= self.phi
+        q = s.result()
+        if q["ok"]:
+            r += 2. - 4. * q["offset"] - .5 * q["impact"] - .01 * q["tilt"]
+        else:
+            r -= 1. if q["crashed"] or q["t"] is not None else .5
+        return None, r, True, dict(kind=self.kind, speed=self.speed, ok=q["ok"], crashed=q["crashed"], none=q["t"] is None)
+
+
+def worker(pipe, seed):
+    env, rng = Env(seed), np.random.default_rng([seed, 7])
+    x = env.reset()
+    while True:
+        msg = pipe.recv()
+        if msg is None:
+            return
+        w, std, n = msg
+        pi = Policy(w); X, A, R, D, info = [], [], [], [], []
+        for _ in range(n):
+            a = pi.mean(x) + std * rng.normal(size=3)
+            y, r, done, i = env.step(a)
+            X.append(x); A.append(a); R.append(r); D.append(done)
+            if done:
+                info.append(i); y = env.reset()
+            x = y
+        pipe.send((np.array(X, np.float32), np.array(A, np.float32), np.array(R, np.float32), np.array(D), x.astype(np.float32), info))
+
+
+def main():
+    import torch
+    from torch import nn
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("--steps", type=int, default=6_000_000)
+    a.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    a.add_argument("--batch", type=int, default=8192)
+    a.add_argument("--seed", type=int, default=0)
+    a.add_argument("--lr", type=float, default=3e-4)
+    a.add_argument("--std", type=float, default=.3, help="처음에 섞을 탐색 잡음")
+    a.add_argument("--init", help="이어서 학습할 파일(.npz)")
+    a.add_argument("--out", default="policy.npz")
+    o = a.parse_args()
+    torch.manual_seed(o.seed)
+    H = 64
+    actor = nn.Sequential(nn.Linear(OBS, H), nn.Tanh(), nn.Linear(H, H), nn.Tanh(), nn.Linear(H, 3))
+    critic = nn.Sequential(nn.Linear(OBS, 128), nn.Tanh(), nn.Linear(128, 128), nn.Tanh(), nn.Linear(128, 1))
+    params = [p for i in (0, 2, 4) for p in (actor[i].weight, actor[i].bias)]
+    with torch.no_grad():
+        if o.init:
+            for p, w in zip(params, Policy(o.init).w):
+                p.copy_(torch.tensor(w))
+        else:
+            actor[4].weight.mul_(.01); actor[4].bias.zero_()
+    logstd = nn.Parameter(torch.full((3,), float(np.log(o.std))))
+    opt = torch.optim.Adam([*actor.parameters(), *critic.parameters(), logstd], lr=o.lr)
+    weights = lambda: [p.detach().numpy().astype(np.float64) for p in params]
+
+    ctx = get_context("spawn"); pipes = []
+    for j in range(o.jobs):
+        mine, theirs = ctx.Pipe()
+        ctx.Process(target=worker, args=(theirs, o.seed * 1000 + j), daemon=True).start(); pipes.append(mine)
+    n, total, t0, recent = o.batch // o.jobs, 0, time.time(), deque(maxlen=600)
+    while total < o.steps:
+        for g in opt.param_groups:
+            g["lr"] = o.lr * max(1 - total / o.steps, .1)
+        std = logstd.exp().detach().numpy().astype(np.float64)
+        for p in pipes:
+            p.send((weights(), std, n))
+        X, A, ADV, RET = [], [], [], []
+        for x, u, r, d, last, info in [p.recv() for p in pipes]:
+            recent.extend(info)
+            with torch.no_grad():
+                v = critic(torch.from_numpy(np.vstack([x, last[None]]))).squeeze(-1).numpy()
+            adv, g = np.zeros(n, np.float32), 0.
+            for i in reversed(range(n)):
+                go = 1. - d[i]
+                g = r[i] + GAMMA * v[i+1] * go - v[i] + GAMMA * LAM * go * g
+                adv[i] = g
+            X.append(x); A.append(u); ADV.append(adv); RET.append(adv + v[:-1])
+        X, A, ADV, RET = (torch.from_numpy(np.concatenate(q)) for q in (X, A, ADV, RET))
+        ADV = (ADV - ADV.mean()) / (ADV.std() + 1e-8)
+        logp = lambda x, u: torch.distributions.Normal(actor(x), logstd.exp()).log_prob(u).sum(-1)
+        with torch.no_grad():
+            old = logp(X, A)
+        for _ in range(8):
+            for idx in torch.randperm(len(X)).split(1024):
+                lp = logp(X[idx], A[idx]); ratio = (lp - old[idx]).exp()
+                loss = -torch.min(ratio * ADV[idx], ratio.clamp(.8, 1.2) * ADV[idx]).mean()
+                loss = loss + .5 * (critic(X[idx]).squeeze(-1) - RET[idx]).pow(2).mean() - .001 * logstd.sum()
+                opt.zero_grad(); loss.backward()
+                nn.utils.clip_grad_norm_([*actor.parameters(), *critic.parameters(), logstd], .5); opt.step()
+            with torch.no_grad():
+                if (old - logp(X, A)).mean() > .02:
+                    break
+        total += len(X)
+        np.savez(o.out, **{f"p{i}": w for i, w in enumerate(weights())})
+        if (total // len(X)) % 5 == 0:
+            rate = lambda lo, hi: np.mean([i["ok"] for i in recent if i["kind"] == "random" and lo <= i["speed"] < hi] or [np.nan])
+            print(f"{total/1e6:5.2f}M {time.time()-t0:5.0f}초  성공률 전체 {np.mean([i['ok'] for i in recent]):.2f}"
+                  f"  불규칙 ~0.6 {rate(0, .6):.2f}  0.6~0.8 {rate(.6, .8):.2f}  0.8~1.1 {rate(.8, 2):.2f}"
+                  f"  추락 {np.mean([i['crashed'] for i in recent]):.2f}  미착륙 {np.mean([i['none'] for i in recent]):.2f}  std {np.exp(logstd.detach().numpy()).round(2)}", flush=True)
+    for p in pipes:
+        p.send(None)
+
+
+if __name__ == "__main__":
+    main()
