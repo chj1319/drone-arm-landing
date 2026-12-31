@@ -54,7 +54,7 @@ TILT, TILT_LOW, SAFE, SAFE_V, SAFE_TILT, SAFE_OFF = P_.TILT, P_.TILT_LOW, P_.SAF
 QUIT_V, QUIT_TILT, SINK, SINK_LOW = P_.QUIT_V, P_.QUIT_TILT, P_.SINK, P_.SINK_LOW
 REACH, C_SPEED, C_ACC, C_LOW, C_HIGH, SHRINK, RAMP = wp.vec3(*Catch.RANGE), Catch.SPEED, Catch.ACC, Catch.LOW, Catch.HIGH, Catch.SHRINK, Catch.RAMP
 THRUST_ERR, MOTOR_ERR, LAG_LO, LAG_HI, TILT_ERR, YAW_ERR = H.THRUST_ERR, H.MOTOR_ERR, *H.LAG_ERR, H.TILT_ERR, H.YAW_ERR
-BREEZE, GROUND, PAD = H.WIND, H.GROUND, PAD_HALF
+BREEZE, GROUND, GROUND_ERR, PAD = H.WIND, H.GROUND, H.GROUND_ERR, PAD_HALF
 HOLD_H = -.15 * L
 LOW, RATE_HI, RATE_LOW, CLIMB = P_.LOW, P_.RATE, P_.RATE_LOW, P_.CLIMB
 SWING, SPREAD, Q_MAX, SERVO_KP = wp.vec3(*H.SWING), wp.vec3(*H.SPREAD), H.SERVO_SPEED, H.SERVO_KP
@@ -107,6 +107,7 @@ class Frame:
     lead: float
     leg: float
     top: float
+    motor_z: float
     tag: float
     rotor: float
 
@@ -169,6 +170,8 @@ class State:
     # 기체 설정과 실제가 다른 정도
     power: wp.vec4
     lag: float
+    ground: float
+    rise: float
     tip: wp.mat33
     breeze: wp.vec3
     # 접촉
@@ -412,7 +415,7 @@ def self_predict(s: State, lead: float, lag: float):
     kh = 1. - wp.exp(-PC_DT / lead)
     kz = 1. - wp.exp(-PC_DT / lag)
     s.a = s.a + wp.cw_mul(wp.vec3(kh, kh, kz), s.u - s.a)
-    acc = s.a + s.b
+    acc = s.a + s.b + wp.vec3(0., 0., s.rise)
     s.p = s.p + s.v * PC_DT + .5 * PC_DT * PC_DT * acc
     s.v = s.v + acc * PC_DT
     for m in range(PAST - 1):
@@ -544,7 +547,7 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, act: vec_act
                     rate = RATE_HI
                 s.h = wp.max(s.h - rate * dt, HOLD_H)
                 vz = -rate
-            if s.commit == 1 and foot < TOUCH and dv < QUIT_V:
+            if (s.commit == 1 or off < SAFE_OFF) and foot < TOUCH and dv < QUIT_V:
                 s.drop = t
     if use_act == 1 and s.state != APPROACH:
         s.h = wp.min(wp.max(s.h - act[2] * dt, wp.min(HOLD_H, s.h)), wp.max(HOVER, s.h))
@@ -684,6 +687,10 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
     P[3, 3] = P[3, 3] + SNAP * SNAP * dt
     s.P = P
     if s.state != LANDED:
+        s.rise = 0.
+        if s.ready == 1 and wp.length(wp.vec2(s.p[0] - s.x[0, 0], s.p[1] - s.x[0, 1])) < PAD:       # drone.ground_rise
+            z = wp.max(s.p[2] - s.x[0, 2] + F[w].motor_z, .5 * F[w].rotor)
+            s.rise = G * GROUND * (F[w].rotor / (4. * z)) * (F[w].rotor / (4. * z))
         s3 = self_predict(s, F[w].lead, F[w].motor_lag)
         s = s3
     s.up = wp.normalize(s.a + UP_G)
@@ -718,7 +725,7 @@ def think(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp.
     elif s.ready == 1:
         s2, acc2, on2 = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(s.up[2], -1., 1.))), a, use_act)
         s = s2
-        acc = acc2
+        acc = acc2 - wp.vec3(0., 0., s.rise)
         on = on2
     go = wp.vec3()
     if on == 1:
@@ -827,7 +834,7 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), touch: 
         if d3[2] <= 0.:
             over = 0.
         near = f.rotor / (4. * wp.max(d3[2], .5 * f.rotor))
-        ctrl[w, c.act0 + i] = s.thrust[i] * s.power[i] * (1. + GROUND * over * near * near)
+        ctrl[w, c.act0 + i] = s.thrust[i] * s.power[i] * (1. + s.ground * over * near * near)
     e, r = noise3(r, c.wind * wp.sqrt(2. * DT) * ns)
     s.gust = s.gust - s.gust * DT + e
     xfrc[w, c.bid] = wp.spatial_vector(s.gust + s.breeze, wp.vec3())
@@ -912,6 +919,7 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
     common = 1. + k * wp.randf(r, -THRUST_ERR, THRUST_ERR)
     for i in range(4):
         s.power[i] = common * (1. + k * wp.randf(r, -MOTOR_ERR, MOTOR_ERR))
+    s.ground = GROUND * (1. + k * wp.randf(r, -GROUND_ERR, GROUND_ERR))
     s.lag = F[w].motor_lag * (1. + k * (wp.randf(r, LAG_LO, LAG_HI) - 1.))
     e, r = uni3(r, wp.vec3(-TILT_ERR, -TILT_ERR, -YAW_ERR), wp.vec3(TILT_ERR, TILT_ERR, YAW_ERR))
     e = e * (k * wp.PI / 180.)
@@ -1122,7 +1130,7 @@ class GpuSim:
             fly, q = D.Flight(m, f), table[i]
             q["mass"], q["J"], q["Ainv"], q["fmax"], q["motor_lag"] = fly.mass, fly.J, fly.Ainv, f.thrust, f.motor_lag
             q["kw"], q["ka"], q["lead"] = fly.kw, fly.ka, 1 / fly.ka + f.motor_lag
-            q["leg"], q["top"], q["tag"], q["rotor"] = f.leg, f.top, f.tag, f.rotor
+            q["motor_z"], q["leg"], q["top"], q["tag"], q["rotor"] = f.motor_z, f.leg, f.top, f.tag, f.rotor
         self.F = wp.array(table[self.which], dtype=Frame)
         for k in [k for k in dir(ms[0]) if k.startswith(("body_", "geom_", "site_", "dof_", "cam_", "actuator_"))]:
             a, now = [np.asarray(getattr(m, k)) for m in ms], getattr(self.m, k, None)

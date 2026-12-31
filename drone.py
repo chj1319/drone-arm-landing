@@ -3,7 +3,7 @@ from math import hypot, radians, sqrt, tan
 import cv2
 import mujoco
 import numpy as np
-from hardware import AIRFRAME, CAM_DT, CAM_FOVY, CAM_H, CAM_POS, CAM_W, L, PAD_HALF
+from hardware import AIRFRAME, CAM_DT, CAM_FOVY, CAM_H, CAM_POS, CAM_W, GROUND, L, PAD_HALF
 from scene import DICT, DRONE_TAG, MARKERS, marker_corners
 
 G = 9.81
@@ -77,9 +77,10 @@ class SelfFilter:
         self.p, self.v, self.b, self.a = (np.zeros(3) for _ in range(4))
         self.old, self.ready = np.zeros((PAST, 3)), False       # 지난 위치 추정. 0번이 지금
 
-    def predict(self, u):
+    def predict(self, u, rise=0.):
+        """u: 명령한 가속도, rise: 지면 효과로 떠오르는 가속도(계산값)."""
         self.a = self.a + self.k * (u - self.a)
-        acc = self.a + self.b
+        acc = self.a + self.b + [0., 0., rise]
         self.p = self.p + self.v * PC_DT + .5 * acc * PC_DT**2
         self.v = self.v + acc * PC_DT
         self.old = np.vstack([self.p, self.old[:-1]])
@@ -199,6 +200,11 @@ class Flight:
         return clamp(lift, 0, self.max)
 
 
+def ground_rise(f, foot, off):
+    """패드 위 foot 높이에서 지면 효과가 기체를 밀어 올리는 가속도의 짐작값."""
+    return G * GROUND * (f.rotor / (4 * max(foot + f.leg + f.motor_z, .5 * f.rotor)))**2 if off < PAD_HALF else 0.
+
+
 class Pilot:
     """접근 -> 정렬 -> 하강 -> 착지. 정렬이 풀리거나 마커를 놓치면 다시 올라간다."""
     HOVER = .85 * L    # 패드 위 대기 높이 [m]
@@ -212,8 +218,8 @@ class Pilot:
     QUIT_V, QUIT_TILT = .25, 12.     # 그 아래에서 이보다 나빠지면 포기하고 다시 올라간다
     SINK, SINK_LOW = .4, .10        # 내려가는 속도의 한계. LOW 아래에서는 뒤쪽 값 [m/s]
     LOW = .4 * L
-    TOUCH, FADE = .012, .8          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
-    EASE, GROW = .7, 3.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
+    TOUCH, FADE = .012, 1.          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
+    EASE, GROW = .7, 2.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
     LOST, CUT, FALL = .4, 1.5, 1.5  # 화면에 LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
@@ -278,7 +284,7 @@ class Pilot:
                     rate = self.RATE if self.h > .5 * L or (self.commit and hypot(*apad[:2]) > .8) else self.RATE_LOW
                     self.h = max(self.h - rate * dt, -.15 * L)
                     vz = -rate
-                if self.commit and foot < self.TOUCH and dv < self.QUIT_V:
+                if (self.commit or off < self.SAFE_OFF) and foot < self.TOUCH and dv < self.QUIT_V:     # 이미 닿을 높이면 더 기다리지 않는다
                     self.drop = t
         if act is not None and self.state != "접근":
             self.h = min(max(self.h - act[2] * dt, min(-.15 * L, self.h)), max(self.HOVER, self.h))

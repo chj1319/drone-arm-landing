@@ -18,7 +18,7 @@ import mujoco
 import numpy as np
 import hardware as AF
 from arm import HOME, Arm, Catch, Motion
-from drone import GRAVITY, PC_DT, Flight, Pilot, SelfFilter, Vision
+from drone import GRAVITY, PC_DT, Flight, Pilot, SelfFilter, Vision, ground_rise
 from scene import PAD_HALF, build
 
 from hardware import CAM_DT, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
@@ -65,6 +65,7 @@ class Sim:
         self.guess = self.cam_late + AF.CAM_JIT / 2 + rng.uniform(-AF.LATE_ERR, AF.LATE_ERR)       # PC가 아는 웹캠 지연
         # 이번 비행에서 기체 설정과 실제가 다른 정도. 드론은 모른다
         self.power = rng.uniform(1 - AF.THRUST_ERR, 1 + AF.THRUST_ERR) * rng.uniform(1 - AF.MOTOR_ERR, 1 + AF.MOTOR_ERR, 4)
+        self.ground, self.rise = AF.GROUND * rng.uniform(1 - AF.GROUND_ERR, 1 + AF.GROUND_ERR), 0.
         self.lag = self.f.motor_lag * rng.uniform(*AF.LAG_ERR)
         self.tip = rotvec(np.radians(rng.uniform(-1, 1, 3) * [AF.TILT_ERR, AF.TILT_ERR, AF.YAW_ERR]))
         a, w = rng.uniform(-np.pi, np.pi), AF.WIND * np.sqrt(rng.uniform())
@@ -113,7 +114,9 @@ class Sim:
                 k.last_seen = t
         kf.predict(PC_DT)
         if k.state != "착지":
-            self.me.predict(self.u)
+            pad = kf.x[0]
+            self.rise = ground_rise(self.f, self.me.p[2] - self.f.leg - pad[2], np.hypot(*(self.me.p - pad)[:2])) if self.me.ready else 0.
+            self.me.predict(self.u, self.rise)
         self.p, self.v = self.me.p, self.me.v
         g = self.me.a + GRAVITY; self.up = g / np.sqrt(g @ g)
 
@@ -126,6 +129,8 @@ class Sim:
             acc = np.array([0, 0, -k.FALL]) if t - k.last_seen < k.CUT else None
         else:
             acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), self.me.b[2], act)
+            if acc is not None:
+                acc[2] -= self.rise
         f = np.zeros(3) if acc is None else self.fly.aim(acc, k.tilt)
         self.u = f / self.fly.mass - GRAVITY
         late = self.wifi_late + rng.uniform(0, AF.WIFI_JIT)
@@ -179,7 +184,7 @@ class Sim:
         r, x = self.f.rotor, (self.d.site_xpos[self.rotors] - pad) @ self.d.site_xmat[self.arm.site].reshape(3, 3)
         over = np.clip((PAD_HALF + r - np.abs(x[:, :2])) / (2 * r), 0, 1).prod(axis=1) * (x[:, 2] > 0)     # 패드 위에 걸친 비율
         near = r / (4 * np.maximum(x[:, 2], .5 * r))
-        return self.thrust * self.power * (1 + AF.GROUND * over * near**2)
+        return self.thrust * self.power * (1 + self.ground * over * near**2)
 
     def tick(self):
         """물리 한 단계."""
