@@ -40,8 +40,9 @@ mat_past = wp.types.matrix(shape=(PAST, 3), dtype=float)
 HOME = wp.vec3(*HOME_)
 P_ = D.Pilot
 HOVER, GATE, CALM, WAIT, CALM_MAX = P_.HOVER, P_.GATE, P_.CALM, P_.WAIT, P_.CALM_MAX
+TRIM, TRIM_MAX = D.TRIM, D.TRIM_MAX
 G, FOCAL, ARM_LAG, PC_DT = D.G, float(D.F), ARM_LAG_, D.PC_DT
-TOUCH, FADE, EASE, LOST, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.LOST, P_.FALL
+TOUCH, FADE, EASE, GROW, LOST, CUT, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.GROW, P_.LOST, P_.CUT, P_.FALL
 SELF_K, UP_G = wp.vec3(*D.SELF_K), wp.vec3(0., 0., D.G)
 CAM_POS, CAM_X, CAM_Y = wp.vec3(*H.CAM_POS), H.CAM_W / 2., H.CAM_H / 2.
 CAM_LATE0, CAM_LATE1, CAM_JIT, CAM_MISS, LATE_ERR = *H.CAM_LATE, H.CAM_JIT, H.CAM_MISS, H.LATE_ERR
@@ -147,6 +148,7 @@ class State:
     order_t: wp.vec4
     orders: mat43
     order: wp.vec3
+    spin: wp.vec3
     # 칼만 필터
     x: mat43
     P: wp.mat44
@@ -431,7 +433,7 @@ def aim(c: Frame, acc: wp.vec3, tilt: float):
 
 
 @wp.func
-def flight(c: Frame, f: wp.vec3, R: wp.mat33, om: wp.vec3):
+def flight(c: Frame, f: wp.vec3, R: wp.mat33, om: wp.vec3, spin: wp.vec3):
     """Flight.__call__: 추력 벡터 -> 모터 추력 4개."""
     z = f / wp.length(f)
     n = wp.sqrt(z[1] * z[1] + z[2] * z[2])
@@ -439,7 +441,9 @@ def flight(c: Frame, f: wp.vec3, R: wp.mat33, om: wp.vec3):
     M = wp.matrix_from_rows(wp.cross(y, z), y, z) @ R
     eR = .5 * wp.vec3(M[2, 1] - M[1, 2], M[0, 2] - M[2, 0], M[1, 0] - M[0, 1])
     rate = clampv(-c.ka * eR, -RATE, RATE)
-    tau = c.J @ (c.kw * (rate - om)) + wp.cross(om, c.J @ om)
+    top = wp.vec3(TRIM_MAX, TRIM_MAX, TRIM_MAX)
+    spin = clampv(spin + TRIM * c.kw * DT * (rate - om), -top, top)
+    tau = c.J @ (c.kw * (rate - om) + spin) + wp.cross(om, c.J @ om)
     A = c.Ainv
     total = wp.min(wp.max(wp.length(f), .3 * c.mass * G), 3.4 * c.fmax)
     lift = wp.vec4(A[0, 0], A[1, 0], A[2, 0], A[3, 0]) * total
@@ -459,7 +463,7 @@ def flight(c: Frame, f: wp.vec3, R: wp.mat33, om: wp.vec3):
         lift = lift + part * room
     for j in range(4):
         lift[j] = wp.clamp(lift[j], 0., c.fmax)
-    return lift
+    return lift, spin
 
 
 @wp.func
@@ -580,7 +584,7 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, act: vec_act
     if use_act == 1 and s.state != APPROACH:
         acc = acc + wp.vec3(act[0], act[1], 0.)
     if s.drop >= 0.:
-        acc = wp.vec3(acc[0], acc[1], -s.b[2] - EASE - G * wp.max(t - s.drop - .5 * FADE, 0.) / (.5 * FADE))
+        acc = wp.vec3(acc[0], acc[1], -s.b[2] - EASE - GROW * (t - s.drop))
     return s, acc, 1
 
 
@@ -709,7 +713,8 @@ def think(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp.
     on = 1
     acc = wp.vec3()
     if s.ready == 1 and t - s.last_seen > LOST and s.state != LANDED and s.drop < 0.:
-        acc = wp.cw_mul(KV, wp.vec3(0., 0., -FALL) - s.v) - s.b
+        acc = wp.vec3(0., 0., -FALL)
+        on = int(t - s.last_seen < CUT)
     elif s.ready == 1:
         s2, acc2, on2 = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(s.up[2], -1., 1.))), a, use_act)
         s = s2
@@ -812,7 +817,9 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), touch: 
     e, r = noise3(r, .01 * ns)
     cmd = wp.vec4()
     if s.order[2] > 0.:
-        cmd = flight(f, s.order, s.tip @ T, wp.vec3(qvel[w, c.v0 + 3], qvel[w, c.v0 + 4], qvel[w, c.v0 + 5]) + e)
+        cmd2, spin = flight(f, s.order, s.tip @ T, wp.vec3(qvel[w, c.v0 + 3], qvel[w, c.v0 + 4], qvel[w, c.v0 + 5]) + e, s.spin)
+        cmd = cmd2
+        s.spin = spin
     s.thrust = s.thrust + (cmd - s.thrust) * (DT / s.lag)
     for i in range(4):                    # Sim.lift
         d3 = wp.transpose(rot(site_xquat[w, c.site])) @ (site_xpos[w, c.rotors[i]] - pad)

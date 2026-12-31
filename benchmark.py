@@ -8,8 +8,11 @@ import os
 import sys
 from collections import Counter
 from multiprocessing import get_context
+import cv2
 import numpy as np
 import sim
+
+cv2.setNumThreads(1)        # 여러 비행을 동시에 돌리므로 비행 하나는 코어 하나만 쓴다
 
 
 def job(kw):

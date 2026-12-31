@@ -18,7 +18,7 @@ import mujoco
 import numpy as np
 import hardware as AF
 from arm import HOME, Arm, Catch, Motion
-from drone import GRAVITY, KV, PC_DT, Flight, Pilot, SelfFilter, Vision
+from drone import GRAVITY, PC_DT, Flight, Pilot, SelfFilter, Vision
 from scene import PAD_HALF, build
 
 from hardware import CAM_DT, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
@@ -59,7 +59,7 @@ class Sim:
         x, y, z = rng.uniform(*AF.START)
         d.qpos[q0:q0+7] = [HOME[0] + x, y * rng.choice([-1, 1]), z, 1, 0, 0, 0]
         mujoco.mj_forward(m, d)
-        self.pilot = Pilot(self.link, self.f)
+        self.pilot = Pilot(self.link, self.f); self.fly.spin = np.zeros(3)
         self.bias = rng.uniform(-AF.CAM_BIAS, AF.CAM_BIAS)   # 웹캠으로 잰 드론 위치의 치우침
         self.cam_late, self.wifi_late = rng.uniform(*AF.CAM_LATE), rng.uniform(*AF.WIFI_LATE)
         self.guess = self.cam_late + AF.CAM_JIT / 2 + rng.uniform(-AF.LATE_ERR, AF.LATE_ERR)       # PC가 아는 웹캠 지연
@@ -123,7 +123,7 @@ class Sim:
         if not self.me.ready:
             acc = np.zeros(3)
         elif t - k.last_seen > k.LOST and k.state != "착지" and k.drop is None:      # 보이지 않는 채로 날아가 버리지 않게 한다
-            acc = KV * ([0, 0, -k.FALL] - self.v) - self.me.b
+            acc = np.array([0, 0, -k.FALL]) if t - k.last_seen < k.CUT else None
         else:
             acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), self.me.b[2], act)
         f = np.zeros(3) if acc is None else self.fly.aim(acc, k.tilt)

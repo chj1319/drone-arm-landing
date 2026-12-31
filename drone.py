@@ -8,6 +8,7 @@ from scene import DICT, DRONE_TAG, MARKERS, marker_corners
 
 G = 9.81
 RATE_GAIN, ATT_RATIO = .8, 3.         # 자세 제어 이득. 모터가 느린 기체일수록 낮춰야 떨지 않는다(gains 참고)
+TRIM, TRIM_MAX = 2., 40.      # 모터 힘이 서로 달라 한쪽으로 도는 것을 쌓아서 없애는 이득 [1/s], 그 한계 [rad/s^2]
 KP, KV = np.array([5., 5., 8.]), np.array([4., 4., 5.])       # 위치, 속도 오차에 곱하는 값(수평 둘, 높이)
 F = CAM_H / 2 / np.tan(np.radians(CAM_FOVY / 2))
 K = np.array([[F, 0, (CAM_W - 1) / 2], [0, F, (CAM_H - 1) / 2], [0, 0, 1.]])
@@ -170,6 +171,7 @@ class Flight:
             p = m.site(f"uav_thrust{i+1}").pos - com
             A[:, i] = [1, p[1], -p[0], m.actuator(f"uav_thrust{i+1}").gear[5]]
         self.Ainv = np.linalg.inv(A)
+        self.spin = np.zeros(3)         # 모터 힘 차이를 메우는 회전 가속도(적분)
         self.act = [m.actuator(f"uav_thrust{i+1}").id for i in range(4)]
 
     def aim(self, acc, tilt=20.):
@@ -178,7 +180,7 @@ class Flight:
         f[:2] *= min(1., tan(radians(tilt)) * f[2] / max(hypot(f[0], f[1]), 1e-6))      # tilt도보다 더 기울이지 않는다
         return f
 
-    def __call__(self, f, R, omega):
+    def __call__(self, f, R, omega, dt=.002):
         """드론: 받은 자세와 추력 명령 -> 모터 추력 4개."""
         z = f / sqrt(f @ f)
         n = hypot(z[1], z[2])
@@ -186,7 +188,8 @@ class Flight:
         M = np.array([cross(y, z), y, z]) @ R            # 목표 자세와 지금 자세의 차이
         eR = .5 * np.array([M[2, 1] - M[1, 2], M[0, 2] - M[2, 0], M[1, 0] - M[0, 1]])
         rate = clamp(-self.ka * eR, -RATE, RATE)
-        tau = self.J @ (self.kw * (rate - omega)) + cross(omega, self.J @ omega)
+        self.spin = clamp(self.spin + TRIM * self.kw * (rate - omega) * dt, -TRIM_MAX, TRIM_MAX)
+        tau = self.J @ (self.kw * (rate - omega) + self.spin) + cross(omega, self.J @ omega)
         # 모터 한계를 넘으면 회전력을 비율대로 줄여 기체가 뒤집히지 않게 한다
         A = self.Ainv
         lift = A[:, 0] * min(max(sqrt(f @ f), .3 * self.mass * G), 3.4 * self.max)
@@ -209,8 +212,9 @@ class Pilot:
     QUIT_V, QUIT_TILT = .25, 12.     # 그 아래에서 이보다 나빠지면 포기하고 다시 올라간다
     SINK, SINK_LOW = .4, .10        # 내려가는 속도의 한계. LOW 아래에서는 뒤쪽 값 [m/s]
     LOW = .4 * L
-    TOUCH, FADE, EASE = .012, .6, 1.        # 이 높이부터는 추력을 조금(EASE [m/s^2]) 줄인 채 가라앉다가, FADE초의 뒤쪽 절반에 걸쳐 끈다 [m], [s]
-    LOST, FALL = .4, .4             # 이만큼 화면에 안 보이면 착륙을 멈추고 이 속도로 곧장 내려온다 [s], [m/s]
+    TOUCH, FADE = .012, .8          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
+    EASE, GROW = .7, 3.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
+    LOST, CUT, FALL = .4, 1.5, 1.5  # 화면에 LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
     def __init__(self, link, f=AIRFRAME):
@@ -306,5 +310,5 @@ class Pilot:
         if act is not None and self.state != "접근":
             acc[:2] += act[:2]
         if self.drop is not None:                 # 닿을 높이에서는 늦게 오는 화면으로 버티려 하지 않고 추력을 고르게 줄인다
-            acc[2] = -push - self.EASE - G * max(t - self.drop - .5 * self.FADE, 0.) / (.5 * self.FADE)
+            acc[2] = -push - self.EASE - self.GROW * (t - self.drop)
         return acc
