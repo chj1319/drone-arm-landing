@@ -21,7 +21,7 @@ DT = .002
 CAM_N, LINK_N = round(H.CAM_DT / DT), round(LINK_DT / DT)
 # 팔의 보고는 보내는 주기와 지연이 같아서 한 칸만 둔다. 웹캠 화면과 명령은 지연이 매번 달라 여러 칸을 돌려 쓴다
 assert round(LINK_DELAY / DT) == LINK_N == POLICY_EVERY
-SHOTS, ORDERS, PAST, TELE = 6, 4, D.PAST, D.TELE
+SHOTS, ORDERS, PAST, TELE = 14, 4, D.PAST, D.TELE
 assert H.CAM_LATE[1] + H.CAM_JIT + D.PC_DT < SHOTS * H.CAM_DT and H.WIFI_LATE[1] + H.WIFI_JIT < (ORDERS - 1) * D.PC_DT
 KINDS = ["static", "line", "circle", "random"]
 APPROACH, ALIGN, DESCEND, LANDED = 0, 1, 2, 3     # drone.Pilot의 접근, 정렬, 하강, 착지
@@ -160,6 +160,7 @@ class State:
     # 칼만 필터
     x: mat43
     P: wp.mat44
+    pads: mat_past              # 지난 패드 위치(PadFilter.old)
     # 착륙 판단
     state: int
     t_state: float
@@ -700,7 +701,13 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xquat: w
             ok = int(s.shot_ok[i])
             s.shot_t[i] = -1.
             if ok == 1:                   # 그때의 패드 위치에서 거꾸로 센 드론의 위치
-                s2 = self_see(s, wp.transpose(s.x) @ wp.vec4(1., -d, d * d / 2., -d * d * d / 6.) - wp.vec3(s.shot_rel[i, 0], s.shot_rel[i, 1], s.shot_rel[i, 2]), d)
+                q = wp.clamp(d / PC_DT, 0., float(PAST) - 1.001)
+                j = int(q)
+                q = q - float(j)
+                was = wp.vec3()
+                for k in range(3):        # PadFilter.ago
+                    was[k] = s.pads[j, k] + q * (s.pads[j + 1, k] - s.pads[j, k])
+                s2 = self_see(s, was - wp.vec3(s.shot_rel[i, 0], s.shot_rel[i, 1], s.shot_rel[i, 2]), d)
                 s = s2
                 s.last_seen = t
     dt = PC_DT
@@ -709,6 +716,13 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xquat: w
     P = A @ s.P @ wp.transpose(A)
     P[3, 3] = P[3, 3] + SNAP * SNAP * dt
     s.P = P
+    for m in range(PAST):
+        i = PAST - 1 - m
+        for k in range(3):
+            if i == 0 or s.n < 10 * POLICY_EVERY:
+                s.pads[i, k] = s.x[0, k]
+            else:
+                s.pads[i, k] = s.pads[i - 1, k]
     r = s.rng
     e, r = noise3(r, ATT_NOISE * c.noise)
     s.rng = r

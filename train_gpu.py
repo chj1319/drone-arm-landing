@@ -15,7 +15,9 @@ from collections import deque
 import numpy as np
 import torch
 from torch import nn
+import hardware
 from hardware import AIRFRAME, random_airframe
+hardware.CAM_LATE = hardware.CAM_LATE_TRAIN       # gpu_sim이 이 값을 읽기 전에 바꾼다
 from gpu_sim import CRITIC_EXTRA, GAMMA, GpuSim
 from policy import LIMIT, OBS, OBS_ARM, Policy
 

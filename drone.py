@@ -138,7 +138,7 @@ def _steady(noise=.004, shake=.3, drift=.4):
 
 
 TELE = 2                           # 드론이 보낸 자세가 PC에서 쓰이기까지 [PC_DT]. 40ms
-PAST = 16                          # 지난 추정을 기억할 개수(0.32초)
+PAST = 36                          # 지난 추정을 기억할 개수(0.72초). 카메라 지연이 이보다 길면 안 된다
 SELF_K = _steady()
 
 
@@ -146,12 +146,15 @@ class PadFilter:
     """축마다 [위치, 속도, 가속도, 가속도 변화율]을 추정하는 칼만 필터."""
     def __init__(self, snap):
         self.x = np.zeros((4, 3)); self.P = np.diag([4., 1., 1., 4.]); self.q = snap
+        self.old, self.n = np.zeros((PAST, 3)), 0         # 지난 위치(0번이 지금)
 
     def predict(self, dt):
         A = np.array([[1, dt, dt*dt/2, dt**3/6], [0, 1, dt, dt*dt/2], [0, 0, 1, dt], [0, 0, 0, 1 - .5*dt]])
         self.x = A @ self.x
         self.P = A @ self.P @ A.T
         self.P[3, 3] += self.q**2 * dt
+        self.n += 1         # 처음 0.2초는 추정이 자리 잡는 중이라 지난 값으로 남기지 않는다
+        self.old = np.vstack([self.x[0], self.old[:-1]]) if self.n > 10 else np.tile(self.x[0], (PAST, 1))
 
     def update(self, H, z, sigma):
         H = np.asarray(H, float)
@@ -161,8 +164,9 @@ class PadFilter:
         self.P = (np.eye(4) - np.outer(k, H)) @ self.P
 
     def ago(self, t):
-        """t초 전의 위치."""
-        return np.array([1, -t, t**2/2, -t**3/6]) @ self.x
+        """t초 전의 위치. 지금 값에서 거꾸로 계산하면 오래된 화면일수록 크게 틀리므로 기억해 둔 값을 쓴다."""
+        i = min(max(t / PC_DT, 0.), PAST - 1.001); j = int(i)
+        return self.old[j] + (i - j) * (self.old[j + 1] - self.old[j])
 
     def see_position(self, z, delay, sigma):
         self.update([1, -delay, delay**2/2, -delay**3/6], z, sigma)
