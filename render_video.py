@@ -66,7 +66,9 @@ def hud(img, pip, x, scene, slow):
     white = (255, 255, 255, 225)
     speed = "" if scene["motion"] == "static" else f"최고 초속 {scene['speed']:.1f}m"
     title = scene.get("title") or NAMES[scene["motion"]]
+    name = {"litewing": "LiteWing", "flix": "Flix"}.get(scene.get("drone"), "")
     f1, f2, f3 = font(46), font(28), font(24)
+    speed = ", ".join(filter(None, (name, speed)))
     width = max(d.textlength(title, f1), 470) + 64
     d.rounded_rectangle((48, 48, 48 + width, 254 if speed else 214), 18, fill=white)
     d.text((80, 72), title, INK, f1)
@@ -149,7 +151,7 @@ def save(path, scenes, jobs=None):
             work.append((sc, fr, idx, f"{path}.{i:02d}{j:02d}.mp4"))
     with get_context("spawn").Pool(jobs) as p:
         parts = p.map(_chunk, work, chunksize=1)
-    out = imageio.get_writer(path, fps=FPS, macro_block_size=8, codec="libx264", quality=None, output_params=["-crf", "20", "-movflags", "+faststart"])
+    out = imageio.get_writer(path, fps=FPS, macro_block_size=8, codec="libx264", quality=None, output_params=["-crf", "27", "-movflags", "+faststart"])
     for part in parts:
         for f in imageio.get_reader(part):
             out.append_data(f)
@@ -160,8 +162,8 @@ def save(path, scenes, jobs=None):
 if __name__ == "__main__":
     import sim
     scenes = []
-    for motion, speed, seed in (("static", 0., 2), ("circle", .2, 1), ("random", .3, 0)):
-        r = sim.run(motion, speed, seed, policy=os.path.join(HERE, "policy_joint.npz"), catch=True)
-        print(motion, speed, "성공" if r["ok"] else "실패", f"중심 오차 {r['offset']*100:.1f}cm")
-        scenes.append(dict(log=r["log"], motion=motion, speed=speed))
+    for drone, motion, speed, seed in (("litewing", "circle", .2, 1), ("litewing", "random", .3, 0), ("flix", "random", .3, 3)):
+        r = sim.run(motion, speed, seed, policy=os.path.join(HERE, "policy_joint.npz"), catch=True, frame=drone)
+        print(drone, motion, speed, "성공" if r["ok"] else "실패", f"중심 오차 {r['offset']*100:.1f}cm")
+        scenes.append(dict(log=r["log"], motion=motion, speed=speed, drone=drone))
     save(sys.argv[1] if len(sys.argv) > 1 else "demo.mp4", scenes)

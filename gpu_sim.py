@@ -42,7 +42,7 @@ P_ = D.Pilot
 HOVER, GATE, CALM, WAIT, CALM_MAX = P_.HOVER, P_.GATE, P_.CALM, P_.WAIT, P_.CALM_MAX
 TRIM, TRIM_MAX = D.TRIM, D.TRIM_MAX
 G, FOCAL, ARM_LAG, PC_DT = D.G, float(D.F), ARM_LAG_, D.PC_DT
-TOUCH, FADE, EASE, GROW, LOST, CUT, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.GROW, P_.LOST, P_.CUT, P_.FALL
+TOUCH, FADE, EASE, GROW, HIDE, LOST, CUT, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.GROW, P_.HIDE, P_.LOST, P_.CUT, P_.FALL
 SELF_K, UP_G = wp.vec3(*D.SELF_K), wp.vec3(0., 0., D.G)
 CAM_POS, CAM_X, CAM_Y = wp.vec3(*H.CAM_POS), H.CAM_W / 2., H.CAM_H / 2.
 CAM_LATE0, CAM_LATE1, CAM_JIT, CAM_MISS, LATE_ERR = *H.CAM_LATE, H.CAM_JIT, H.CAM_MISS, H.LATE_ERR
@@ -158,6 +158,7 @@ class State:
     t_state: float
     h: float
     last_seen: float
+    tag_seen: float
     I: wp.vec3
     aborts: int
     commit: int
@@ -517,7 +518,7 @@ def pilot(s: State, leg: float, lead: float, t: float, tilt: float, act: vec_act
             s.t_state = t
     elif s.state == DESCEND:
         cone = .07 * L + .12 * wp.max(foot, 0.)
-        lost = (not seen) and foot > .12 * L      # 통신이 있을 때만 다룬다
+        lost = t - s.last_seen > HIDE and foot > .12 * L      # 통신이 있을 때만 다룬다
         rough = foot < .8 * SAFE and (dv > QUIT_V or tilt > QUIT_TILT)
         if s.drop >= 0.:
             if t - s.drop > FADE - 1e-4:
@@ -676,6 +677,7 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
                 s.x = x4
                 s.P = P4
             if ok >= 2:
+                s.tag_seen = t
                 s2 = self_see(s, wp.vec3(s.shot_tag[i, 0], s.shot_tag[i, 1], s.shot_tag[i, 2]) - F[w].top * s.up, d)
                 s = s2
             if ok == 3:
@@ -719,9 +721,9 @@ def think(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp.
         s.next = wp.vec3(a[3], a[4], a[5])
     on = 1
     acc = wp.vec3()
-    if s.ready == 1 and t - s.last_seen > LOST and s.state != LANDED and s.drop < 0.:
+    if s.ready == 1 and t - s.tag_seen > LOST and s.state != LANDED and s.drop < 0.:
         acc = wp.vec3(0., 0., -FALL)
-        on = int(t - s.last_seen < CUT)
+        on = int(t - s.tag_seen < CUT)
     elif s.ready == 1:
         s2, acc2, on2 = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(s.up[2], -1., 1.))), a, use_act)
         s = s2
@@ -940,6 +942,7 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
     s.P = wp.diag(wp.vec4(4., 1., 1., 4.))
     s.h = HOVER
     s.last_seen = -9.
+    s.tag_seen = -9.
     s.t_gate = -1.
     s.calmest = 9.
     s.t_land = -1.

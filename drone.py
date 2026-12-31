@@ -21,12 +21,15 @@ RATE = np.array([4., 4., 1.])      # 최대 회전 속도 [rad/s]
 
 class Vision:
     """위에서 내려다보는 웹캠 한 장에서 패드 중심과 드론 위쪽 마커의 위치를 잰다(세계 좌표)."""
+    SEEN = .995     # 작은 마커는 화면에서 조금 작게 읽혀 6mm쯤 멀게 나온다. 드론을 패드에 올려놓고 잰 높이로 맞춘다
+
     def __init__(self, tag=AIRFRAME.tag):
-        h = tag / 2
+        h = tag * self.SEEN / 2
         self.tag = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]])
         p = cv2.aruco.DetectorParameters()
         p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.det = cv2.aruco.ArucoDetector(DICT, p)
+        self.few = False        # 패드 마커 네 개 중 두 개 이하만 보였는지
 
     @staticmethod
     def _solve(obj, img, how):
@@ -47,6 +50,7 @@ class Vision:
                 obj.append(marker_corners(int(i))); img.append(c.reshape(4, 2))
             elif i == DRONE_TAG:
                 drone = self._solve(self.tag, c.reshape(4, 2).astype(float), cv2.SOLVEPNP_IPPE_SQUARE)
+        self.few = len(obj) < 3
         return self._solve(np.vstack(obj), np.vstack(img).astype(float), cv2.SOLVEPNP_IPPE) if obj else None, drone
 
     @staticmethod
@@ -220,7 +224,8 @@ class Pilot:
     LOW = .4 * L
     TOUCH, FADE = .012, 1.          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
     EASE, GROW = .7, 2.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
-    LOST, CUT, FALL = .4, 1.5, 1.5  # 화면에 LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
+    HIDE = 1.       # 드론이 패드를 가려도 이만큼은 팔이 알려 주는 속도로 따라가며 계속 내려간다 [s]
+    LOST, CUT, FALL = .4, 1.5, 1.5  # 드론이 화면에 LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
     def __init__(self, link, f=AIRFRAME):
@@ -264,7 +269,7 @@ class Pilot:
                 self.go("하강", t)
         elif self.state == "하강":
             cone = .07 * L + .12 * max(foot, 0)       # 낮을수록 엄격한 허용 오차
-            lost = not seen if foot > .12 * L else not self.link and t - self.last_seen > .5
+            lost = t - self.last_seen > (self.HIDE if self.link else .3) if foot > .12 * L else not self.link and t - self.last_seen > .5
             rough = foot < .8 * self.SAFE and (dv > self.QUIT_V or tilt > self.QUIT_TILT)
             if self.drop is not None:
                 if t - self.drop > self.FADE - 1e-6:

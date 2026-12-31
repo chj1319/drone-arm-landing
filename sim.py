@@ -21,7 +21,7 @@ from arm import HOME, Arm, Catch, Motion
 from drone import GRAVITY, PC_DT, Flight, Pilot, SelfFilter, Vision, ground_rise
 from scene import PAD_HALF, build
 
-from hardware import CAM_DT, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
+from hardware import CAM_DT, CAM_POS, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
 LINK_DT, LINK_DELAY = .02, .02   # 팔 -> PC 통신 50Hz, 지연 20ms
 POLICY_EVERY = 10                # 학습한 보정값은 50Hz로 갱신
 
@@ -65,6 +65,7 @@ class Sim:
         self.guess = self.cam_late + AF.CAM_JIT / 2 + rng.uniform(-AF.LATE_ERR, AF.LATE_ERR)       # PC가 아는 웹캠 지연
         # 이번 비행에서 기체 설정과 실제가 다른 정도. 드론은 모른다
         self.power = rng.uniform(1 - AF.THRUST_ERR, 1 + AF.THRUST_ERR) * rng.uniform(1 - AF.MOTOR_ERR, 1 + AF.MOTOR_ERR, 4)
+        self.tag_seen = -9.
         self.ground, self.rise = AF.GROUND * rng.uniform(1 - AF.GROUND_ERR, 1 + AF.GROUND_ERR), 0.
         self.lag = self.f.motor_lag * rng.uniform(*AF.LAG_ERR)
         self.tip = rotvec(np.radians(rng.uniform(-1, 1, 3) * [AF.TILT_ERR, AF.TILT_ERR, AF.YAW_ERR]))
@@ -102,13 +103,16 @@ class Sim:
                 kf.see_position(pp, LINK_DELAY, .15)
             kf.see_velocity(pv, LINK_DELAY, .02)
         while self.frames and self.frames[0][0] <= t:
-            came, pad, tag = self.frames.pop(0)
+            came, pad, tag, few = self.frames.pop(0)
             age = t - came + self.guess
             if pad is not None:
+                if few and t - k.last_seen < 1.:    # 드론이 마커를 가려 한두 개만 보이면 높이가 크게 틀린다. 방향만 쓰고 높이는 추정을 믿는다
+                    pad = CAM_POS + (pad - CAM_POS) * (kf.x[0, 2] - kf.x[1, 2] * age - CAM_POS[2]) / (pad[2] - CAM_POS[2])
                 if t - k.last_seen > 1.0:   # 처음 보는 순간 위치를 크게 고칠 수 있게
                     kf.P[0, 0] += .05
                 kf.see_position(pad, age, .005)
             if tag is not None:
+                self.tag_seen = t
                 self.me.see(tag - self.f.top * self.up, age)
             if pad is not None and tag is not None:
                 k.last_seen = t
@@ -125,8 +129,8 @@ class Sim:
         k, t, rng = self.pilot, self.d.time, self.rng
         if not self.me.ready:
             acc = np.zeros(3)
-        elif t - k.last_seen > k.LOST and k.state != "착지" and k.drop is None:      # 보이지 않는 채로 날아가 버리지 않게 한다
-            acc = np.array([0, 0, -k.FALL]) if t - k.last_seen < k.CUT else None
+        elif t - self.tag_seen > k.LOST and k.state != "착지" and k.drop is None:      # 드론이 보이지 않는 채로 날아가 버리지 않게 한다
+            acc = np.array([0, 0, -k.FALL]) if t - self.tag_seen < k.CUT else None
         else:
             acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), self.me.b[2], act)
             if acc is not None:
@@ -204,7 +208,7 @@ class Sim:
                 tag = tag + self.bias
             late = self.cam_late + rng.uniform(0, AF.CAM_JIT)
             if rng.uniform() >= AF.CAM_MISS:
-                self.frames.append((t + late, pad, tag))
+                self.frames.append((t + late, pad, tag, self.eye.few))
 
         self.feel(pad_true, true_R)
         while self.orders and self.orders[0][0] <= t:
