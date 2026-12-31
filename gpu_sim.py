@@ -21,7 +21,7 @@ DT = .002
 CAM_N, LINK_N = round(H.CAM_DT / DT), round(LINK_DT / DT)
 # 팔의 보고는 보내는 주기와 지연이 같아서 한 칸만 둔다. 웹캠 화면과 명령은 지연이 매번 달라 여러 칸을 돌려 쓴다
 assert round(LINK_DELAY / DT) == LINK_N == POLICY_EVERY
-SHOTS, ORDERS, PAST = 6, 4, D.PAST
+SHOTS, ORDERS, PAST, TELE = 6, 4, D.PAST, D.TELE
 assert H.CAM_LATE[1] + H.CAM_JIT + D.PC_DT < SHOTS * H.CAM_DT and H.WIFI_LATE[1] + H.WIFI_JIT < (ORDERS - 1) * D.PC_DT
 KINDS = ["static", "line", "circle", "random"]
 APPROACH, ALIGN, DESCEND, LANDED = 0, 1, 2, 3     # drone.Pilot의 접근, 정렬, 하강, 착지
@@ -36,6 +36,7 @@ mat56 = wp.types.matrix(shape=(N, 6), dtype=float)
 mat43 = wp.types.matrix(shape=(4, 3), dtype=float)
 vec_shot = wp.types.vector(length=SHOTS, dtype=float)
 mat_shot = wp.types.matrix(shape=(SHOTS, 3), dtype=float)
+mat_us = wp.types.matrix(shape=(TELE + 1, 3), dtype=float)
 mat_past = wp.types.matrix(shape=(PAST, 3), dtype=float)
 HOME = wp.vec3(*HOME_)
 P_ = D.Pilot
@@ -44,10 +45,11 @@ TRIM, TRIM_MAX = D.TRIM, D.TRIM_MAX
 G, FOCAL, ARM_LAG, PC_DT = D.G, float(D.F), ARM_LAG_, D.PC_DT
 TOUCH, FADE, EASE, GROW, HIDE, LOST, CUT, FALL = P_.TOUCH, P_.FADE, P_.EASE, P_.GROW, P_.HIDE, P_.LOST, P_.CUT, P_.FALL
 SELF_K, UP_G = wp.vec3(*D.SELF_K), wp.vec3(0., 0., D.G)
-CAM_POS, CAM_X, CAM_Y = wp.vec3(*H.CAM_POS), H.CAM_W / 2., H.CAM_H / 2.
+CAM_X, CAM_Y = H.CAM_W / 2., H.CAM_H / 2.
+SYNC, ATT_NOISE = H.ATT_SYNC, float(np.radians(H.ATT_NOISE))
 CAM_LATE0, CAM_LATE1, CAM_JIT, CAM_MISS, LATE_ERR = *H.CAM_LATE, H.CAM_JIT, H.CAM_MISS, H.LATE_ERR
 WIFI_LATE0, WIFI_LATE1, WIFI_JIT, WIFI_MISS = *H.WIFI_LATE, H.WIFI_JIT, H.WIFI_MISS
-CAM_BIAS, START0, START1 = wp.vec3(*H.CAM_BIAS), wp.vec3(*H.START[0]), wp.vec3(*H.START[1])
+START0, START1 = wp.vec3(*H.START[0]), wp.vec3(*H.START[1])
 KP, KV = wp.vec3(*D.KP), wp.vec3(*D.KV)
 ACC_LO, ACC_HI, RATE = wp.vec3(*D.ACC_LO), wp.vec3(*D.ACC_HI), wp.vec3(*D.RATE)
 TILT, TILT_LOW, SAFE, SAFE_V, SAFE_TILT, SAFE_OFF = P_.TILT, P_.TILT_LOW, P_.SAFE, P_.SAFE_V, P_.SAFE_TILT, P_.SAFE_OFF
@@ -55,6 +57,8 @@ QUIT_V, QUIT_TILT, SINK, SINK_LOW = P_.QUIT_V, P_.QUIT_TILT, P_.SINK, P_.SINK_LO
 REACH, C_SPEED, C_ACC, C_LOW, C_HIGH, SHRINK, RAMP = wp.vec3(*Catch.RANGE), Catch.SPEED, Catch.ACC, Catch.LOW, Catch.HIGH, Catch.SHRINK, Catch.RAMP
 THRUST_ERR, MOTOR_ERR, LAG_LO, LAG_HI, TILT_ERR, YAW_ERR = H.THRUST_ERR, H.MOTOR_ERR, *H.LAG_ERR, H.TILT_ERR, H.YAW_ERR
 BREEZE, GROUND, GROUND_ERR, PAD = H.WIND, H.GROUND, H.GROUND_ERR, PAD_HALF
+NMARK = len(D.CORNERS)
+CORN = wp.types.matrix(shape=(4 * NMARK, 2), dtype=float)(*map(float, D.CORNERS[..., :2].ravel()))
 HOLD_H = -.15 * L
 LOW, RATE_HI, RATE_LOW, CLIMB = P_.LOW, P_.RATE, P_.RATE_LOW, P_.CLIMB
 SWING, SPREAD, Q_MAX, SERVO_KP = wp.vec3(*H.SWING), wp.vec3(*H.SPREAD), H.SERVO_SPEED, H.SERVO_KP
@@ -106,9 +110,8 @@ class Frame:
     ka: float
     lead: float
     leg: float
-    top: float
     motor_z: float
-    tag: float
+    cam: float
     rotor: float
 
 
@@ -125,7 +128,7 @@ class State:
     w: wp.vec3
     arm_q: vecq
     # 센서
-    bias: wp.vec3
+    sync: float
     cam_late: float
     wifi_late: float
     guess: float
@@ -133,15 +136,19 @@ class State:
     mail_v: wp.vec3
     mail_ok: int
     shot_t: vec_shot            # 화면이 도착하는 시각. 음수면 빈 칸
-    shot_pad: mat_shot
-    shot_tag: mat_shot
-    shot_ok: vec_shot           # 1 패드만, 2 드론만, 3 둘 다
+    shot_rel: mat_shot          # 드론에서 본 패드 위치
+    shot_ok: vec_shot
     # PC가 추정한 드론(drone.SelfFilter)
     p: wp.vec3
     v: wp.vec3
     b: wp.vec3
     a: wp.vec3
     u: wp.vec3
+    back_p: wp.vec3             # TELE 전의 값(SelfFilter.cp, cv, ca)
+    back_v: wp.vec3
+    back_a: wp.vec3
+    us: mat_us
+    ups: mat_us
     old: mat_past
     ready: int
     up: wp.vec3
@@ -158,7 +165,6 @@ class State:
     t_state: float
     h: float
     last_seen: float
-    tag_seen: float
     I: wp.vec3
     aborts: int
     commit: int
@@ -371,28 +377,32 @@ def kf_update(x: mat43, P: wp.mat44, H: wp.vec4, z: wp.vec3, sigma: float):
 
 
 @wp.func
-def in_view(x: wp.vec3, edge: float):
-    d = CAM_POS - x
-    return FOCAL * (wp.abs(d[1]) + edge) < CAM_X * d[2] and FOCAL * (wp.abs(d[0]) + edge) < CAM_Y * d[2]
+def in_view(x: wp.vec3, R: wp.mat33, pad: wp.vec3, Rp: wp.mat33, cam: float):
+    """Vision.imitate: 마커 하나라도 화면에 온전히 들어오는지."""
+    for m in range(NMARK):
+        ok = 1
+        for k in range(4):
+            c = wp.transpose(R) @ (pad + Rp @ wp.vec3(CORN[m * 4 + k, 0], CORN[m * 4 + k, 1], 0.) - x)
+            z = -c[2] - cam
+            if not (z > .003 and FOCAL * wp.abs(c[0]) < (CAM_X - 4.) * z and FOCAL * wp.abs(c[1]) < (CAM_Y - 4.) * z):
+                ok = 0
+        if ok == 1:
+            return 1
+    return 0
 
 
 @wp.func
-def blur(x: wp.vec3, e: wp.vec3):
-    """Vision.sigma"""
-    d = CAM_POS[2] - x[2]
-    return wp.vec3(.0008 * d * e[0], .0008 * d * e[1], .004 * d * d * e[2])
-
-
-@wp.func
-def self_see(s: State, z: wp.vec3, age: float):
+def self_see(s: State, z: wp.vec3, since: float):
     """SelfFilter.see"""
     if s.ready == 0:
         s.ready = 1
         s.p = z
+        s.back_p = z
         for n in range(PAST):
             for k in range(3):
                 s.old[n, k] = z[k]
         return s
+    age = wp.max(since - float(TELE) * PC_DT, 0.)
     i = wp.min(age / PC_DT, float(PAST) - 1.001)
     j = int(i)
     w = i - float(j)
@@ -404,8 +414,8 @@ def self_see(s: State, z: wp.vec3, age: float):
         if q > 0.:
             for k in range(3):
                 s.old[n, k] += (SELF_K[0] + SELF_K[1] * q + .5 * SELF_K[2] * q * q) * e[k]
-    s.p = wp.vec3(s.old[0, 0], s.old[0, 1], s.old[0, 2])
-    s.v = s.v + (SELF_K[1] + SELF_K[2] * age) * e
+    s.back_p = wp.vec3(s.old[0, 0], s.old[0, 1], s.old[0, 2])
+    s.back_v = s.back_v + (SELF_K[1] + SELF_K[2] * age) * e
     s.b = s.b + SELF_K[2] * e
     return s
 
@@ -414,17 +424,39 @@ def self_see(s: State, z: wp.vec3, age: float):
 def self_predict(s: State, lead: float, lag: float):
     """SelfFilter.predict"""
     kh = 1. - wp.exp(-PC_DT / lead)
-    kz = 1. - wp.exp(-PC_DT / lag)
-    s.a = s.a + wp.cw_mul(wp.vec3(kh, kh, kz), s.u - s.a)
-    acc = s.a + s.b + wp.vec3(0., 0., s.rise)
-    s.p = s.p + s.v * PC_DT + .5 * PC_DT * PC_DT * acc
-    s.v = s.v + acc * PC_DT
+    k3 = wp.vec3(kh, kh, 1. - wp.exp(-PC_DT / lag))
+    for m in range(TELE):
+        n = TELE - m
+        for k in range(3):
+            s.us[n, k] = s.us[n - 1, k]
+    for k in range(3):
+        s.us[0, k] = s.u[k]
+    up = wp.max(s.ups[0, 2], .5)
+    p = s.back_p
+    v = s.back_v
+    az = s.back_a[2]
+    push = s.b + wp.vec3(0., 0., s.rise)
+    a = wp.vec3(s.ups[0, 0] / up * (G + az), s.ups[0, 1] / up * (G + az), az)
+    a = a + wp.cw_mul(k3, wp.vec3(s.us[TELE, 0], s.us[TELE, 1], s.us[TELE, 2]) - a)
+    p = p + v * PC_DT + .5 * PC_DT * PC_DT * (a + push)
+    v = v + (a + push) * PC_DT
+    s.back_p = p
+    s.back_v = v
+    s.back_a = a
+    for m in range(TELE):
+        n = TELE - 1 - m
+        a = a + wp.cw_mul(k3, wp.vec3(s.us[n, 0], s.us[n, 1], s.us[n, 2]) - a)
+        p = p + v * PC_DT + .5 * PC_DT * PC_DT * (a + push)
+        v = v + (a + push) * PC_DT
+    s.p = p
+    s.v = v
+    s.a = a
     for m in range(PAST - 1):
         n = PAST - 1 - m
         for k in range(3):
             s.old[n, k] = s.old[n - 1, k]
     for k in range(3):
-        s.old[0, k] = s.p[k]
+        s.old[0, k] = s.back_p[k]
     return s
 
 
@@ -644,7 +676,7 @@ def pad_velocity(c: Const, w: int, pad: wp.vec3, xanchor: wp.array2d(dtype=wp.ve
 
 
 @wp.kernel
-def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
+def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), xquat: wp.array2d(dtype=wp.quat)):
     """Sim.sense"""
     w = wp.tid()
     s = S[w]
@@ -654,10 +686,9 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
     if s.mail_ok == 1:
         s.mail_ok = 0
         d = LINK_DELAY
-        if t - s.last_seen > 1.:
-            x1, P1 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.mail_p, .15)
-            s.x = x1
-            s.P = P1
+        x1, P1 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), s.mail_p, .005)
+        s.x = x1
+        s.P = P1
         x2, P2 = kf_update(s.x, s.P, wp.vec4(0., 1., -d, d * d / 2.), s.mail_v, .02)
         s.x = x2
         s.P = P2
@@ -668,19 +699,9 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
             d = t - s.shot_t[i] + s.guess
             ok = int(s.shot_ok[i])
             s.shot_t[i] = -1.
-            if ok == 1 or ok == 3:
-                if t - s.last_seen > 1.:
-                    P3 = s.P
-                    P3[0, 0] = P3[0, 0] + .05
-                    s.P = P3
-                x4, P4 = kf_update(s.x, s.P, wp.vec4(1., -d, d * d / 2., -d * d * d / 6.), wp.vec3(s.shot_pad[i, 0], s.shot_pad[i, 1], s.shot_pad[i, 2]), .005)
-                s.x = x4
-                s.P = P4
-            if ok >= 2:
-                s.tag_seen = t
-                s2 = self_see(s, wp.vec3(s.shot_tag[i, 0], s.shot_tag[i, 1], s.shot_tag[i, 2]) - F[w].top * s.up, d)
+            if ok == 1:                   # 그때의 패드 위치에서 거꾸로 센 드론의 위치
+                s2 = self_see(s, wp.transpose(s.x) @ wp.vec4(1., -d, d * d / 2., -d * d * d / 6.) - wp.vec3(s.shot_rel[i, 0], s.shot_rel[i, 1], s.shot_rel[i, 2]), d)
                 s = s2
-            if ok == 3:
                 s.last_seen = t
     dt = PC_DT
     A = wp.mat44(1., dt, dt * dt / 2., dt * dt * dt / 6., 0., 1., dt, dt * dt / 2., 0., 0., 1., dt, 0., 0., 0., 1. - .5 * dt)
@@ -688,6 +709,15 @@ def sense(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State)):
     P = A @ s.P @ wp.transpose(A)
     P[3, 3] = P[3, 3] + SNAP * SNAP * dt
     s.P = P
+    r = s.rng
+    e, r = noise3(r, ATT_NOISE * c.noise)
+    s.rng = r
+    up = s.tip @ (rot(xquat[w, c.bid]) @ wp.vec3(0., 0., 1.)) + e
+    for n in range(TELE):
+        for k in range(3):
+            s.ups[n, k] = s.ups[n + 1, k]
+    for k in range(3):
+        s.ups[TELE, k] = up[k]
     if s.state != LANDED:
         s.rise = 0.
         if s.ready == 1 and wp.length(wp.vec2(s.p[0] - s.x[0, 0], s.p[1] - s.x[0, 1])) < PAD:       # drone.ground_rise
@@ -721,9 +751,9 @@ def think(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), act: wp.
         s.next = wp.vec3(a[3], a[4], a[5])
     on = 1
     acc = wp.vec3()
-    if s.ready == 1 and t - s.tag_seen > LOST and s.state != LANDED and s.drop < 0.:
+    if s.ready == 1 and t - s.last_seen > LOST and s.state != LANDED and s.drop < 0.:
         acc = wp.vec3(0., 0., -FALL)
-        on = int(t - s.tag_seen < CUT)
+        on = int(t - s.last_seen < CUT)
     elif s.ready == 1:
         s2, acc2, on2 = pilot(s, f.leg, f.lead, t, wp.degrees(wp.acos(wp.clamp(s.up[2], -1., 1.))), a, use_act)
         s = s2
@@ -791,19 +821,18 @@ def before(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), touch: 
         s.mail_ok = 1
     if n % CAM_N == 0 and s.state != LANDED:
         i = (n / CAM_N) % SHOTS
-        tag = xp + T @ wp.vec3(0., 0., f.top)
-        ok = int(in_view(pad, .8 * PAD)) + 2 * int(in_view(tag, .7 * f.tag))
-        e, r = noise3(r, ns)
-        x1 = pad + blur(pad, e)
-        e, r = noise3(r, ns)
-        x2 = tag + blur(tag, e) + s.bias
+        x = wp.transpose(T) @ (pad - xp)
+        z = wp.max(-x[2] - f.cam, 0.)
+        e, r = noise3(r, ns)              # Vision.sigma
+        x = x + wp.cw_mul(e, wp.vec3(.0004 + .0022 * z, .0004 + .0022 * z, .001 + .018 * z * z))
+        turn = wp.vec3(qvel[w, c.v0 + 3], qvel[w, c.v0 + 4], qvel[w, c.v0 + 5]) * s.sync
+        x = s.tip @ (T @ (wp.quat_to_matrix(wp.quat_from_axis_angle(wp.normalize(turn + wp.vec3(0., 0., 1e-9)), wp.length(turn))) @ x))
         s.shot_t[i] = t + s.cam_late + ns * wp.randf(r) * CAM_JIT
         if ns > 0. and wp.randf(r) < CAM_MISS:
             s.shot_t[i] = -1.
-        s.shot_ok[i] = float(ok)
+        s.shot_ok[i] = float(in_view(xp, T, pad, rot(site_xquat[w, c.site]), f.cam))
         for k in range(3):
-            s.shot_pad[i, k] = x1[k]
-            s.shot_tag[i, k] = x2[k]
+            s.shot_rel[i, k] = x[k]
 
     # Sim.feel. 처음에는 앞 비행의 접촉이 남아 있을 수 있다
     touching = int(n > 0 and legs >= 1)
@@ -911,8 +940,7 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
     e, r = uni3(r, START0, START1)
     side = wp.sign(wp.randf(r) - .5)
     start = wp.vec3(HOME[0] + e[0], side * e[1], e[2])
-    e, r = uni3(r, -CAM_BIAS, CAM_BIAS)
-    s.bias = e
+    s.sync = c.vary * wp.randf(r, -SYNC, SYNC)
     s.cam_late = wp.randf(r, CAM_LATE0, CAM_LATE1)
     s.wifi_late = wp.randf(r, WIFI_LATE0, WIFI_LATE1)
     s.guess = s.cam_late + CAM_JIT / 2. + wp.randf(r, -LATE_ERR, LATE_ERR)
@@ -939,10 +967,11 @@ def reset_worlds(c: Const, F: wp.array(dtype=Frame), S: wp.array(dtype=State), e
     s.rng = r
     s.arm_q = c.q_home
     s.up = wp.vec3(0., 0., 1.)
+    for i in range(TELE + 1):
+        s.ups[i, 2] = 1.
     s.P = wp.diag(wp.vec4(4., 1., 1., 4.))
     s.h = HOVER
     s.last_seen = -9.
-    s.tag_seen = -9.
     s.t_gate = -1.
     s.calmest = 9.
     s.t_land = -1.
@@ -1133,7 +1162,7 @@ class GpuSim:
             fly, q = D.Flight(m, f), table[i]
             q["mass"], q["J"], q["Ainv"], q["fmax"], q["motor_lag"] = fly.mass, fly.J, fly.Ainv, f.thrust, f.motor_lag
             q["kw"], q["ka"], q["lead"] = fly.kw, fly.ka, 1 / fly.ka + f.motor_lag
-            q["motor_z"], q["leg"], q["top"], q["tag"], q["rotor"] = f.motor_z, f.leg, f.top, f.tag, f.rotor
+            q["motor_z"], q["leg"], q["cam"], q["rotor"] = f.motor_z, f.leg, f.cam, f.rotor
         self.F = wp.array(table[self.which], dtype=Frame)
         for k in [k for k in dir(ms[0]) if k.startswith(("body_", "geom_", "site_", "dof_", "cam_", "actuator_"))]:
             a, now = [np.asarray(getattr(m, k)) for m in ms], getattr(self.m, k, None)
@@ -1175,7 +1204,7 @@ class GpuSim:
         wp.launch(score, self.nworld, [self.c, self.F, self.S, d.xpos, d.site_xpos, self.rew_, self.done_, self.info_], device=self.device)
 
     def _sense(self):
-        wp.launch(sense, self.nworld, [self.c, self.F, self.S], device=self.device)
+        wp.launch(sense, self.nworld, [self.c, self.F, self.S, self.d.xquat], device=self.device)
 
     def _think(self):
         wp.launch(think, self.nworld, [self.c, self.F, self.S, self.act_, self.use_act], device=self.device)

@@ -10,8 +10,7 @@ import imageio
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from drone import Vision
-from hardware import AIRFRAME, DRONES, CAM_H, CAM_W
+from hardware import AIRFRAME, DRONES
 from scene import HERE, build
 
 W, H, FPS = 1920, 1080, 30
@@ -66,7 +65,7 @@ def hud(img, pip, x, scene, slow):
     white = (255, 255, 255, 225)
     speed = "" if scene["motion"] == "static" else f"최고 초속 {scene['speed']:.1f}m"
     title = scene.get("title") or NAMES[scene["motion"]]
-    name = {"litewing": "LiteWing", "flix": "Flix"}.get(scene.get("drone"), "")
+    name = {"flix": "Flix + 카메라"}.get(scene.get("drone"), "")
     f1, f2, f3 = font(46), font(28), font(24)
     speed = ", ".join(filter(None, (name, speed)))
     width = max(d.textlength(title, f1), 470) + 64
@@ -85,12 +84,12 @@ def hud(img, pip, x, scene, slow):
         d.rounded_rectangle((W - 48 - 250, 48, W - 48, 108), 18, fill=INK)
         d.text((W - 48 - 125, 78), "4배 느리게", "white", f2, anchor="mm")
     else:
-        pw, ph = 576, 324
+        pw, ph = 480, 360
         x0, y0 = W - 48 - pw, 48
         mask = Image.new("L", (pw, ph), 0); ImageDraw.Draw(mask).rounded_rectangle((0, 0, pw, ph), 16, fill=255)
         d.rounded_rectangle((x0 - 6, y0 - 6, x0 + pw + 6, y0 + ph + 56), 20, fill=white)
-        lay.paste(Image.fromarray(cv2.resize(pip, (pw, ph), interpolation=cv2.INTER_AREA)), (x0, y0), mask)
-        d.text((x0 + 8, y0 + ph + 12), "위에 고정한 웹캠", INK, f2)
+        lay.paste(Image.fromarray(cv2.resize(pip, (pw, ph), interpolation=cv2.INTER_LINEAR)), (x0, y0), mask)
+        d.text((x0 + 8, y0 + ph + 12), "드론 카메라 (320×240)", INK, f2)
     rel = x["drone"] - x["pad"]
     off, high = np.linalg.norm(rel[:2]) * 100, max(rel[2] - AIRFRAME.leg, 0) * 100
     d.rounded_rectangle((48, H - 158, 48 + 470, H - 48), 18, fill=white)
@@ -105,11 +104,10 @@ def _chunk(a):
     """프레임 묶음 하나를 그린다."""
     scene, frames, idx, part = a
     log, dt = scene["log"], scene["log"][1]["t"] - scene["log"][0]["t"]
-    m = build(DRONES.get(scene.get("drone"), AIRFRAME)); d = mujoco.MjData(m); eye = Vision()
-    main, small = mujoco.Renderer(m, H, W), mujoco.Renderer(m, CAM_H, CAM_W)
+    m = build(DRONES.get(scene.get("drone"), AIRFRAME)); d = mujoco.MjData(m)
+    main = mujoco.Renderer(m, H, W)
     F = mujoco.mjtRndFlag
     main.scene.flags[F.mjRND_FOG] = 1
-    small.scene.flags[F.mjRND_SHADOW] = small.scene.flags[F.mjRND_REFLECTION] = 0   # sim.py의 카메라와 같은 화면
     drone, pad = np.array([x["drone"] for x in log]), np.array([x["pad"] for x in log])
     sd, sp = smooth(drone, 1.2, dt), smooth(pad, 1.6, dt)
     cam = mujoco.MjvCamera()
@@ -132,18 +130,16 @@ def _chunk(a):
         img = main.render()
         pip = None
         if not slow:
-            small.update_scene(d, camera="webcam"); pip = small.render().copy()
-            eye(pip); c, ids = eye.last
-            if ids is not None:
-                for q in c:
-                    cv2.polylines(pip, [np.round(q).astype(int)], True, (240, 120, 40), 10, cv2.LINE_AA)
+            pip = cv2.cvtColor(cv2.resize(x["img"], (960, 720), interpolation=cv2.INTER_LINEAR), cv2.COLOR_GRAY2RGB)     # PC가 실제로 받은 화면
+            for q in x["tags"]:
+                cv2.polylines(pip, [np.round(q * 3).astype(int)], True, (240, 120, 40), 6, cv2.LINE_AA)
         out.append_data(hud(img, pip, x, scene, slow))
     out.close()
     return part
 
 
 def save(path, scenes, jobs=None):
-    jobs = jobs or min(os.cpu_count() or 2, 4)
+    jobs = jobs or 2
     work = []
     for i, sc in enumerate(scenes):
         fr = schedule(sc["log"])
@@ -162,7 +158,7 @@ def save(path, scenes, jobs=None):
 if __name__ == "__main__":
     import sim
     scenes = []
-    for drone, motion, speed, seed in (("litewing", "circle", .2, 1), ("litewing", "random", .3, 0), ("flix", "random", .3, 3)):
+    for drone, motion, speed, seed in (("flix", "static", 0., 1), ("flix", "circle", .2, 1), ("flix", "random", .3, 0)):
         r = sim.run(motion, speed, seed, policy=os.path.join(HERE, "policy_joint.npz"), catch=True, frame=drone)
         print(drone, motion, speed, "성공" if r["ok"] else "실패", f"중심 오차 {r['offset']*100:.1f}cm")
         scenes.append(dict(log=r["log"], motion=motion, speed=speed, drone=drone))

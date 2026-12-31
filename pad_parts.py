@@ -12,8 +12,8 @@ import trimesh
 from shapely import Polygon
 from PIL import Image
 from trimesh.creation import box, cylinder
-from hardware import AIRFRAME, PAD_HALF, PAD_MASS
-from scene import DICT, DRONE_TAG, HERE, pad_image
+from hardware import PAD_HALF, PAD_MASS
+from scene import HERE, pad_image
 
 OUT = os.path.join(HERE, "models", "pad")
 SIDE = PAD_HALF * 1000                  # 조각 한 변 [mm]
@@ -73,7 +73,7 @@ def bracket():
 
 
 def sheets(dpi=300):
-    """실제 크기로 뽑을 마커: A4 네 장에 패드 4분의 1씩, 다섯째 장에 드론 위쪽 마커. 인쇄할 때 '실제 크기(100%)'를 고른다."""
+    """실제 크기로 뽑을 마커: A4 네 장에 패드 4분의 1씩. 인쇄할 때 '실제 크기(100%)'를 고른다."""
     mm = dpi / 25.4
     n = int(round(2 * SIDE * mm)); n -= n % 2
     full, h, pages = pad_image(n), n // 2, []
@@ -86,9 +86,6 @@ def sheets(dpi=300):
         pages.append(Image.fromarray(p))
     for i, (r, c) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
         page(full[r * h:(r + 1) * h, c * h:(c + 1) * h], f"pad {i + 1}/4  {SIDE:.0f} mm  print at 100%")
-    k = int(round(AIRFRAME.tag * 1000 * mm)); q = k // 6
-    tag = np.full((k + 2 * q, k + 2 * q), 255, np.uint8); tag[q:q + k, q:q + k] = cv2.aruco.generateImageMarker(DICT, DRONE_TAG, k)
-    page(cv2.cvtColor(tag, cv2.COLOR_GRAY2RGB), f"drone  black {AIRFRAME.tag * 1000:.0f} mm")
     pages[0].save(os.path.join(OUT, "markers_a4.pdf"), save_all=True, append_images=pages[1:], resolution=dpi)
 
 

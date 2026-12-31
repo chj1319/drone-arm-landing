@@ -1,7 +1,7 @@
 """하드웨어 설정. 팔, 패드, 드론이 바뀌면 이 파일의 숫자부터 바꾼다.
 
-지금 조합은 3D 프린트로 만드는 SO-101 팔(12V STS3215 모터 5개), 소형 드론 LiteWing(완제품), 위에 고정한 웹캠이다. 드론을 직접 출력하려면 FLIX를 쓴다.
-드론에는 카메라가 없다. PC가 웹캠으로 드론과 패드를 함께 보고, 드론에는 Wi-Fi로 자세와 추력을 보낸다.
+지금 조합은 3D 프린트로 만드는 SO-101 팔(12V STS3215 모터 5개)과, 아래를 보는 카메라를 단 Flix(프레임을 출력하는 소형 드론)다.
+드론은 카메라 화면과 자세를 Wi-Fi로 PC에 보낸다. PC가 화면 속 패드로 드론의 위치를 거꾸로 계산하고, 드론에 자세와 추력을 보낸다.
 [제원]은 공개된 값, [모델]은 SO-101 저장소의 시뮬레이션 파일에 있는 값, [가정]은 실물에서 재서 고쳐야 하는 값이다.
 """
 from dataclasses import dataclass
@@ -41,16 +41,13 @@ class Airframe:
     yaw: float = .0043                  # 추력 1N당 몸체를 돌리는 힘 [Nm]
     leg: float = .025                   # 몸체 원점에서 착륙 다리 끝까지 내려간 거리 [m]
     leg_xy: float = .032                # 중심에서 다리까지 앞뒤, 좌우 거리 [m]
-    top: float = .030                   # 몸체 원점에서 위쪽 마커까지의 높이 [m]
-    tag: float = .040                   # 위쪽 마커 한 변 [m]
+    cam: float = .008                   # 몸체 원점에서 카메라 렌즈까지 내려간 거리 [m]
 
 
-# LiteWing 45g [제원] + 배터리 약 17g + 마커와 다리 5g [가정]. 프로펠러 55mm [제원], 모터 사이 대각선 10cm, 추력은 무게의 약 1.9배 [가정]
-LITEWING = Airframe(mass=.067, thrust=.31, motor_x=.036, motor_y=.036, rotor=.0275)
-# Flix 약 65g + 마커와 다리 5g. 모터 위치와 프로펠러 65mm는 공개된 값, 추력은 무게의 약 2배 [가정]
-FLIX = Airframe(mass=.070, thrust=.35, motor_x=.0424, motor_y=.0424, rotor=.0325)
-AIRFRAME = LITEWING
-DRONES = {"litewing": LITEWING, "flix": FLIX}
+# Flix 약 65g + 카메라 보드 8g + 다리 3g [가정]. 모터 위치와 프로펠러 65mm는 공개된 값, 추력은 카메라 없을 때 무게의 약 2배로 가정했다(카메라를 달면 1.9배)
+FLIX = Airframe(mass=.076, thrust=.35, motor_x=.0424, motor_y=.0424, rotor=.0325)
+DRONES = {"flix": FLIX}
+AIRFRAME = FLIX
 
 
 def random_airframe(rng):
@@ -59,7 +56,7 @@ def random_airframe(rng):
     k = rng.uniform(.85, 1.15)
     mass = a.mass * k**2.5 * rng.uniform(.85, 1.2)
     return Airframe(mass=mass, thrust=rng.uniform(1.6, 2.6) * mass * 9.81 / 4, motor_lag=rng.uniform(.03, .065),
-                    **{n: getattr(a, n) * k for n in ("motor_x", "motor_y", "motor_z", "rotor", "yaw", "leg", "leg_xy")})
+                    **{n: getattr(a, n) * k for n in ("motor_x", "motor_y", "motor_z", "rotor", "yaw", "leg", "leg_xy", "cam")})
 
 
 # 비행마다 달라지고 드론은 모르는 값. 드론은 위에 적힌 값을 그대로 믿고 난다 [전부 가정]
@@ -71,17 +68,21 @@ WIND = .010                             # 비행 내내 한쪽으로 부는 바�
 GUST = .005                             # 무작위로 변하는 바람 힘의 표준편차 [N]
 GROUND, GROUND_ERR = 2.5, .4            # 패드 가까이에서 추력이 느는 정도. 1 + GROUND (R/4z)^2. PC는 GROUND로 짐작하고, 실제는 비행마다 이 비율만큼 다르다
 
-# ---------------------------------------------------------------- 웹캠과 Wi-Fi [전부 가정]
-CAM_POS = np.array([HOME[0], 0., 1.5])  # 웹캠 위치 [m]. 아래를 똑바로 보고, 화면의 긴 쪽이 좌우(y)를 향한다
-CAM_W, CAM_H, CAM_FOVY = 1920, 1080, 43.3       # 흔한 1080p 웹캠의 화각 [도]
-CAM_DT = .034                           # 30장/초
-CAM_LATE, CAM_JIT = (.05, .12), .02     # 찍은 뒤 위치 계산이 끝나기까지 [s]. 앞은 비행마다, 뒤는 장마다 달라진다
-CAM_MISS = .02                          # 흐려지거나 가려서 못 읽는 비율
-CAM_BIAS = np.array([.004, .004, .006]) # 마커 크기와 카메라 보정이 조금 틀려서 생기는 드론 위치의 치우침 [m]
+# ---------------------------------------------------------------- 드론 카메라와 Wi-Fi [지연과 노출은 가정]
+CAM_W, CAM_H = 320, 240                 # OV2640의 QVGA. Flix에 카메라를 단 사례가 쓴 크기다
+CAM_DIAG = 120.                         # 렌즈의 대각선 화각 [도]. OV2640은 66도와 120도 렌즈를 판다. 왜곡은 미리 편 것으로 본다
+CAM_FOVY = float(np.degrees(2 * np.arctan(np.tan(np.radians(CAM_DIAG / 2)) * CAM_H / np.hypot(CAM_W, CAM_H))))
+CAM_DT = .05                            # 20장/초. QVGA를 Wi-Fi로 보낸 측정 20~25장/초
+CAM_LATE, CAM_JIT = (.08, .18), .03     # 찍은 뒤 위치 계산이 끝나기까지 [s]. 앞은 비행마다, 뒤는 장마다 달라진다
+CAM_MISS = .05                          # Wi-Fi에서 사라지거나 깨지는 화면의 비율
+CAM_EXPO, CAM_READ = (.005, .015), .04  # 노출 시간(비행마다 다름)과, 화면 맨 윗줄부터 아랫줄까지 찍는 데 걸리는 시간 [s]
+CAM_JPEG = 30                           # JPEG 화질(0~100)
+ATT_SYNC = .01                          # 화면과 자세의 시각이 어긋나는 정도 [s]. 카메라와 비행 제어가 같은 칩(ESP32-S3)이라 드론이 함께 적어 보낸다고 본다
+ATT_NOISE = .3                          # 드론이 보내는 자세의 흔들림 [도]
 WIFI_LATE, WIFI_JIT = (.005, .035), .01 # 명령이 드론에 도착하기까지 [s]
 WIFI_MISS = .02                         # 사라지는 명령의 비율
-LATE_ERR = .015                         # 웹캠 지연을 미리 재어 PC에 적어 둘 때의 오차 [s]. Wi-Fi 지연은 항상 20ms로 친다
-START = np.array([[-.15, .25, .35], [.15, .45, .6]])     # 드론이 나타나는 곳: 팔 앞뒤 x, 옆으로 |y|, 높이 [m]
+LATE_ERR = .015                         # 카메라 지연을 미리 재어 PC에 적어 둘 때의 오차 [s]. Wi-Fi 지연은 항상 20ms로 친다
+START = np.array([[-.15, .10, .50], [.15, .25, .75]])    # 착륙을 시작하는 곳: 팔 앞뒤 x, 옆으로 |y|, 높이 [m]. 태그가 화면에 보이는 범위다
 
 # ---------------------------------------------------------------- 합격 기준. 전부 만족해야 성공이다
 MAX_OFF, MAX_SLIP = .07, .02            # 패드 중심 오차, 닿은 뒤 밀린 거리 [m]

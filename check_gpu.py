@@ -7,13 +7,13 @@ import argparse
 import os
 from multiprocessing import get_context
 import numpy as np
-from hardware import AIRFRAME, FLIX, random_airframe
+from hardware import AIRFRAME, random_airframe
 from policy import LIMIT, Policy, observe
 from sim import POLICY_EVERY, Sim
 
 CASES = [("static", 0.), ("circle", .1), ("circle", .2), ("random", .1), ("random", .2), ("random", .3)]
 
-FRAMES = [AIRFRAME, FLIX, *(random_airframe(np.random.default_rng(i)) for i in range(2))]       # 잡음 없는 비교에서는 여러 기체로 확인한다
+FRAMES = [AIRFRAME, *(random_airframe(np.random.default_rng(i)) for i in range(3))]       # 잡음 없는 비교에서는 여러 기체로 확인한다
 
 
 class Quiet:
@@ -36,7 +36,7 @@ def cpu_flight(job):
     s.rng, s.eye_rng = Quiet(s.rng), Quiet(s.eye_rng)
     s.mail, s.frames, s.calls, s.orders = OnTime(), OnTime(), OnTime(), OnTime()
     a = s.path
-    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), bias=s.bias, cam_late=s.cam_late, wifi_late=s.wifi_late, guess=s.guess, start=s.d.qpos[s.q0:s.q0+3].copy(),
+    start = dict(kind=kind, speed=speed, c=a.c, ph=a.ph, w=getattr(a, "w", np.zeros(3)), sync=s.sync, cam_late=s.cam_late, wifi_late=s.wifi_late, guess=s.guess, start=s.d.qpos[s.q0:s.q0+3].copy(),
                  power=s.power, ground=s.ground, lag=s.lag, tip=s.tip, breeze=s.breeze)
     brain, act, X, PAD, ST, OB = policy and Policy(policy), None, [], [], [], []
     names = ["접근", "정렬", "하강", "착지"]
@@ -79,7 +79,7 @@ def load(g, starts):
     s, q, x = g.S.numpy(), g.d.qpos.numpy(), g.d.xpos.numpy()
     for i, a in enumerate(starts):
         s["kind"][i], s["speed"][i] = gpu_sim.KINDS.index(a["kind"]), a["speed"]
-        for k in ("c", "ph", "w", "bias", "power", "ground", "lag", "tip", "breeze", "cam_late", "wifi_late", "guess"):
+        for k in ("c", "ph", "w", "sync", "power", "ground", "lag", "tip", "breeze", "cam_late", "wifi_late", "guess"):
             s[k][i] = a[k]
         q[i, g.cpu.q0:g.cpu.q0+3] = x[i, g.cpu.bid] = a["start"]
     g.S.assign(s); g.d.qpos.assign(q); g.d.xpos.assign(x)

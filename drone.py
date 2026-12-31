@@ -3,8 +3,8 @@ from math import hypot, radians, sqrt, tan
 import cv2
 import mujoco
 import numpy as np
-from hardware import AIRFRAME, CAM_DT, CAM_FOVY, CAM_H, CAM_POS, CAM_W, GROUND, L, PAD_HALF
-from scene import DICT, DRONE_TAG, MARKERS, marker_corners
+from hardware import AIRFRAME, CAM_DT, CAM_FOVY, CAM_H, CAM_JPEG, CAM_READ, CAM_W, GROUND, L, PAD_HALF
+from scene import DICT, MARKERS, marker_corners
 
 G = 9.81
 RATE_GAIN, ATT_RATIO = .8, 3.         # 자세 제어 이득. 모터가 느린 기체일수록 낮춰야 떨지 않는다(gains 참고)
@@ -13,87 +13,107 @@ KP, KV = np.array([5., 5., 8.]), np.array([4., 4., 5.])       # 위치, 속도 �
 F = CAM_H / 2 / np.tan(np.radians(CAM_FOVY / 2))
 K = np.array([[F, 0, (CAM_W - 1) / 2], [0, F, (CAM_H - 1) / 2], [0, 0, 1.]])
 CORNERS = np.array([marker_corners(i) for i in MARKERS])     # 마커 5개 x 모서리 4개 x 3
-R_CAM = np.array([[0., -1, 0], [-1, 0, 0], [0, 0, -1]])      # 웹캠 좌표(x 오른쪽, y 아래, z 앞) -> 세계 좌표
+R_BC = np.diag([1., -1., -1.])     # OpenCV 카메라 좌표 -> 드론 몸체 좌표
+GRID = np.dstack([*np.meshgrid(np.arange(CAM_W, dtype=float), np.arange(CAM_H, dtype=float)), np.ones((CAM_H, CAM_W))])
 PC_DT = .02                        # PC가 위치를 추정하고 명령을 보내는 주기 [s]
 ACC_LO, ACC_HI, GRAVITY = np.array([-8., -8., -8.]), np.array([8., 8., 6.]), np.array([0., 0., G])
 RATE = np.array([4., 4., 1.])      # 최대 회전 속도 [rad/s]
 
 
 class Vision:
-    """위에서 내려다보는 웹캠 한 장에서 패드 중심과 드론 위쪽 마커의 위치를 잰다(세계 좌표)."""
-    SEEN = .995     # 작은 마커는 화면에서 조금 작게 읽혀 6mm쯤 멀게 나온다. 드론을 패드에 올려놓고 잰 높이로 맞춘다
-
-    def __init__(self, tag=AIRFRAME.tag):
-        h = tag * self.SEEN / 2
-        self.tag = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]])
+    """드론 카메라 한 장에서 패드 중심의 위치를 잰다(드론 몸체 좌표)."""
+    def __init__(self, cam=AIRFRAME.cam):
+        self.cam, self.last = cam, ((), None)
         p = cv2.aruco.DetectorParameters()
         p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.det = cv2.aruco.ArucoDetector(DICT, p)
-        self.few = False        # 패드 마커 네 개 중 두 개 이하만 보였는지
 
-    @staticmethod
-    def _solve(obj, img, how):
-        ok, rv, tv = cv2.solvePnP(obj, img, K, None, flags=how)
-        if not ok:
-            return None
-        rv, tv = cv2.solvePnPRefineLM(obj, img, K, None, rv, tv)
-        err = np.linalg.norm(cv2.projectPoints(obj, rv, tv, K, None)[0].reshape(-1, 2) - img, axis=1).mean()
-        return None if err > 2. or not .1 < tv[2, 0] < 3 else CAM_POS + R_CAM @ tv.ravel()
-
-    def __call__(self, rgb):
-        """(패드 중심, 드론 마커). 못 찾은 것은 None."""
-        corners, ids, _ = self.det.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
-        self.last = (corners, ids)
-        obj, img, drone = [], [], None
+    def __call__(self, img):
+        """흑백 화면 -> 패드 중심. 못 찾으면 None."""
+        self.last = corners, ids, _ = self.det.detectMarkers(img)
+        obj, pix = [], []
         for c, i in zip(corners, () if ids is None else ids.ravel()):
             if int(i) in MARKERS:
-                obj.append(marker_corners(int(i))); img.append(c.reshape(4, 2))
-            elif i == DRONE_TAG:
-                drone = self._solve(self.tag, c.reshape(4, 2).astype(float), cv2.SOLVEPNP_IPPE_SQUARE)
-        self.few = len(obj) < 3
-        return self._solve(np.vstack(obj), np.vstack(img).astype(float), cv2.SOLVEPNP_IPPE) if obj else None, drone
+                obj.append(marker_corners(int(i))); pix.append(c.reshape(4, 2))
+        if not obj:
+            return None
+        obj, pix = np.vstack(obj), np.vstack(pix).astype(float)
+        ok, rv, tv = cv2.solvePnP(obj, pix, K, None, flags=cv2.SOLVEPNP_IPPE)
+        if not ok:
+            return None
+        rv, tv = cv2.solvePnPRefineLM(obj, pix, K, None, rv, tv)
+        err = np.linalg.norm(cv2.projectPoints(obj, rv, tv, K, None)[0].reshape(-1, 2) - pix, axis=1).mean()
+        return None if err > 5. or not .005 < tv[2, 0] < 3 else R_BC @ tv.ravel() - [0, 0, self.cam]
+
+    def spoil(self, rgb, x, R, v, om, expo, rng):
+        """깨끗하게 그린 화면을 실제 카메라처럼 망가뜨린다: 줄마다 찍히는 때가 다르고(롤링 셔터), 노출 동안 번지고, 잡음과 JPEG 자국이 생긴다.
+
+        x, R, v, om: 패드에서 본 드론의 위치, 자세, 속도, 회전 속도(몸체 좌표).
+        """
+        g = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (CAM_W, CAM_H), interpolation=cv2.INTER_AREA)
+        def view(x, R):                 # 패드 평면 -> 화면
+            Rc = R_BC @ R.T
+            return K @ np.column_stack([Rc[:, 0], Rc[:, 1], -Rc @ (x - R[:, 2] * self.cam)])
+        e = 1e-3
+        M = view(x, R) @ np.linalg.inv(view(x + v * e, R @ cv2.Rodrigues(om * e)[0]))
+        q = GRID @ M.T
+        flow = (q[..., :2] / q[..., 2:] - GRID[..., :2]) / e       # 1초에 움직이는 화소
+        late = (GRID[..., 1] / CAM_H - .5) * CAM_READ
+        out = np.zeros((CAM_H, CAM_W), np.float32)
+        for s in (-.4, -.2, 0., .2, .4):
+            m = np.float32(GRID[..., :2] + flow * (late + s * expo)[..., None])
+            out += cv2.remap(g, m[..., 0], m[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        out = np.clip(out / 5 * .8 + 20 + rng.normal(0, 4, out.shape), 0, 255).astype(np.uint8)
+        return cv2.imdecode(cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, CAM_JPEG])[1], cv2.IMREAD_GRAYSCALE)
 
     @staticmethod
-    def sigma(dist):
-        """마커까지의 거리에 따른 오차(수평, 높이) [m]. 그린 화면에서 잰 값에 여유를 둔 것이다."""
-        return .0008 * dist, .004 * dist**2
+    def sigma(z):
+        """패드까지의 높이에 따른 오차(수평, 높이) [m]. 그린 화면에서 잰 값이다."""
+        return .0004 + .0022 * z, .001 + .018 * z**2
 
-    def imitate(self, pad, tag, rng):
-        """화면을 그리지 않고 __call__의 결과를 흉내 낸다. 화면 가장자리에서 마커가 잘리면 못 본 것으로 친다."""
-        out = []
-        for x, edge in ((pad, PAD_HALF * .8), (tag, self.tag[1, 0] * 1.4)):
-            d = CAM_POS - x
-            seen = F * (abs(d[1]) + edge) < CAM_W / 2 * d[2] and F * (abs(d[0]) + edge) < CAM_H / 2 * d[2]
-            sx, sz = self.sigma(d[2])
-            e = rng.normal(0, 1, 3) * [sx, sx, sz]
-            out.append(x + e if seen else None)
-        return out
+    def imitate(self, x, R, pad, R_pad, rng):
+        """화면을 그리지 않고 __call__의 결과를 흉내 낸다. 마커 하나가 화면에 온전히 들어오면 보인 것으로 친다."""
+        c = (pad + CORNERS @ R_pad.T - x) @ R + [0, 0, self.cam]
+        z = -c[..., 2]
+        inside = (z > .003) & (F * np.abs(c[..., 0]) < (CAM_W / 2 - 4) * z) & (F * np.abs(c[..., 1]) < (CAM_H / 2 - 4) * z)
+        if not inside.all(axis=1).any():
+            return None
+        rel = R.T @ (pad - x)
+        sx, sz = self.sigma(max(-rel[2] - self.cam, 0.))
+        return rel + rng.normal(0, 1, 3) * [sx, sx, sz]
 
 
 class SelfFilter:
-    """PC가 웹캠으로 추정하는 드론의 위치, 속도와 꾸준히 미는 힘(가속도).
+    """PC가 카메라로 추정하는 드론의 위치, 속도와 꾸준히 미는 힘(가속도).
 
-    드론에 보낸 명령을 알고 있으므로, 화면이 늦게 도착해도 그동안의 움직임을 계산으로 메운다.
-    늦게 온 화면은 찍힌 때의 추정과 비교해 고치고, 그 뒤의 추정도 같은 만큼 옮긴다.
+    드론이 40ms 전의 자세를 보내오므로 그때까지의 움직임은 실제로 기운 만큼으로 계산하고(c로 시작하는 값),
+    그 뒤부터 다음 명령이 닿을 때까지는 보낸 명령으로 짐작한다(p, v, a). 늦게 온 화면은 찍힌 때의 추정과 비교해 고친다.
     """
     def __init__(self, lag):
         self.k = 1 - np.exp(-PC_DT / np.array(lag))       # 명령한 가속도가 실제로 나오기까지의 지연. 수평은 기체가 기울어야 해서 더 느리다
-        self.p, self.v, self.b, self.a = (np.zeros(3) for _ in range(4))
-        self.old, self.ready = np.zeros((PAST, 3)), False       # 지난 위치 추정. 0번이 지금
+        self.cp, self.cv, self.ca, self.p, self.v, self.b, self.a = (np.zeros(3) for _ in range(7))
+        self.us, self.old, self.ready = np.zeros((TELE + 1, 3)), np.zeros((PAST, 3)), False       # 보낸 명령(0번이 마지막), 지난 위치 추정(0번이 TELE 전)
 
-    def predict(self, u, rise=0.):
-        """u: 명령한 가속도, rise: 지면 효과로 떠오르는 가속도(계산값)."""
-        self.a = self.a + self.k * (u - self.a)
-        acc = self.a + self.b + [0., 0., rise]
-        self.p = self.p + self.v * PC_DT + .5 * acc * PC_DT**2
-        self.v = self.v + acc * PC_DT
-        self.old = np.vstack([self.p, self.old[:-1]])
+    def predict(self, u, up, rise=0.):
+        """u: 마지막에 명령한 가속도, up: 드론이 보낸 TELE번 전의 위 방향, rise: 지면 효과로 떠오르는 가속도(계산값)."""
+        self.us = np.vstack([u, self.us[:-1]])
+        self.ca[:2] = up[:2] / max(up[2], .5) * (G + self.ca[2])
+        p, v, a, push = self.cp, self.cv, self.ca, self.b + [0., 0., rise]
+        for n in range(TELE, -1, -1):
+            a = a + self.k * (self.us[n] - a)
+            p = p + v * PC_DT + .5 * (a + push) * PC_DT**2
+            v = v + (a + push) * PC_DT
+            if n == TELE:
+                self.cp, self.cv, self.ca = p, v, a.copy()
+        self.p, self.v, self.a = p, v, a
+        self.old = np.vstack([self.cp, self.old[:-1]])
 
     def see(self, z, age):
         """age초 전에 찍은 위치 z."""
         if not self.ready:
-            self.p, self.old, self.ready = z.copy(), np.tile(z, (PAST, 1)), True
+            self.p, self.cp, self.old, self.ready = z.copy(), z.copy(), np.tile(z, (PAST, 1)), True
             return
+        age = max(age - TELE * PC_DT, 0.)
         i = min(age / PC_DT, PAST - 1.001); j = int(i)
         e = z - (self.old[j] + (i - j) * (self.old[j + 1] - self.old[j]))
         dp, dv, db = SELF_K[:, None] * e
@@ -101,10 +121,10 @@ class SelfFilter:
             s = age - n * PC_DT
             if s > 0:
                 self.old[n] += dp + dv * s + .5 * db * s * s
-        self.p, self.v, self.b = self.old[0].copy(), self.v + dv + db * age, self.b + db
+        self.cp, self.cv, self.b = self.old[0].copy(), self.cv + dv + db * age, self.b + db
 
 
-def _steady(noise=.003, shake=.3, drift=.4):
+def _steady(noise=.004, shake=.3, drift=.4):
     """SelfFilter의 이득. 위치 오차 noise [m], 모르는 흔들림 shake [m/s^2], 미는 힘이 변하는 정도 drift로 정한다."""
     t = CAM_DT
     A, H = np.array([[1, t, t*t/2], [0, 1, t], [0, 0, 1.]]), np.array([1., 0, 0])
@@ -117,7 +137,8 @@ def _steady(noise=.003, shake=.3, drift=.4):
     return k
 
 
-PAST = 12                          # 지난 추정을 기억할 개수(0.24초)
+TELE = 2                           # 드론이 보낸 자세가 PC에서 쓰이기까지 [PC_DT]. 40ms
+PAST = 16                          # 지난 추정을 기억할 개수(0.32초)
 SELF_K = _steady()
 
 
@@ -138,6 +159,10 @@ class PadFilter:
         k = self.P @ H / S
         self.x += np.outer(k, z - H @ self.x)
         self.P = (np.eye(4) - np.outer(k, H)) @ self.P
+
+    def ago(self, t):
+        """t초 전의 위치."""
+        return np.array([1, -t, t**2/2, -t**3/6]) @ self.x
 
     def see_position(self, z, delay, sigma):
         self.update([1, -delay, delay**2/2, -delay**3/6], z, sigma)
@@ -224,14 +249,14 @@ class Pilot:
     LOW = .4 * L
     TOUCH, FADE = .012, 1.          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
     EASE, GROW = .7, 2.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
-    HIDE = 1.       # 드론이 패드를 가려도 이만큼은 팔이 알려 주는 속도로 따라가며 계속 내려간다 [s]
-    LOST, CUT, FALL = .4, 1.5, 1.5  # 드론이 화면에 LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
+    HIDE = .4       # 태그가 이보다 오래 안 보이면 하강을 멈추고 올라가 다시 찾는다 [s]. 바로 위에서는 그대로 내려앉는다
+    LOST, CUT, FALL = .8, 2., 1.5   # LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
-    def __init__(self, link, f=AIRFRAME):
+    def __init__(self, f=AIRFRAME):
         self.leg, self.tilt = f.leg, self.TILT
         self.lead = 1 / gains(f)[1] + f.motor_lag       # 자세와 모터가 명령을 따라가는 지연 [s]
-        self.kf, self.link = PadFilter(8. if link else 2.), link
+        self.kf = PadFilter(8.)
         self.state, self.t_state, self.h = "접근", 0., self.HOVER
         self.last_seen, self.I, self.aborts = -9., np.zeros(3), 0
         self.commit, self.t_gate, self.calmest, self.late = False, None, 9., False
@@ -269,7 +294,7 @@ class Pilot:
                 self.go("하강", t)
         elif self.state == "하강":
             cone = .07 * L + .12 * max(foot, 0)       # 낮을수록 엄격한 허용 오차
-            lost = t - self.last_seen > (self.HIDE if self.link else .3) if foot > .12 * L else not self.link and t - self.last_seen > .5
+            lost = t - self.last_seen > self.HIDE and foot > .12 * L
             rough = foot < .8 * self.SAFE and (dv > self.QUIT_V or tilt > self.QUIT_TILT)
             if self.drop is not None:
                 if t - self.drop > self.FADE - 1e-6:
