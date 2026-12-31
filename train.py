@@ -112,7 +112,7 @@ def main():
     from torch import nn
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--steps", type=int, default=6_000_000)
-    a.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    a.add_argument("--jobs", type=int, default=max((os.cpu_count() or 4) // 4, 1))
     a.add_argument("--batch", type=int, default=8192)
     a.add_argument("--seed", type=int, default=0)
     a.add_argument("--lr", type=float, default=3e-4)

@@ -92,7 +92,7 @@ def compare(policy, pool, seeds, catch):
     g = gpu_sim.GpuSim(len(jobs), noise=0., use_act=bool(policy), catch=catch, frames=[FRAMES[j[2] % len(FRAMES)] for j in jobs])
     load(g, [c[0] for c in cpu])
     brain = policy and torch_policy(policy, g.obs.device)
-    n = max(len(c[1]) for c in cpu); X, PAD, ST, OB = [], [], [], []
+    n = max(len(c[1]) for c in cpu) + 10; X, PAD, ST, OB = [], [], [], []
     for i in range(n):
         if i % POLICY_EVERY == 0:
             g._sense(); g._observe(); OB.append(g.obs.cpu().numpy())
@@ -162,7 +162,7 @@ if __name__ == "__main__":
     a.add_argument("--seeds", type=int, default=4, help="잡음 없는 비교에서 조건마다 비행 수")
     a.add_argument("--policy", help="학습한 보정값 파일. 안 주면 기존 제어기")
     a.add_argument("--catch", action="store_true", help="팔이 돕는 조건")
-    a.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
+    a.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 4))
     o = a.parse_args()
     with get_context("spawn").Pool(o.jobs) as pool:
         for p in ((o.policy,) if o.policy else (None,)):

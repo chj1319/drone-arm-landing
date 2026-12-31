@@ -15,6 +15,18 @@ import sim
 cv2.setNumThreads(1)        # 여러 비행을 동시에 돌리므로 비행 하나는 코어 하나만 쓴다
 
 
+def spare_jobs():
+    """다른 프로그램이 쓸 몫을 남기고 동시에 돌릴 비행 수: 코어의 1/4, 남은 메모리의 1/4 중 작은 쪽."""
+    n = (os.cpu_count() or 4) // 4
+    try:
+        with open("/proc/meminfo") as f:
+            free = next(int(x.split()[1]) for x in f if x.startswith("MemAvailable")) / 1e6
+        n = min(n, int(free / 4 / .6))
+    except (OSError, StopIteration):
+        pass
+    return max(n, 1)
+
+
 def job(kw):
     r = sim.run(**kw); r.pop("log")
     return r
@@ -25,7 +37,7 @@ NO_LINK = [("static", 0.), ("circle", .1), ("random", .1)]       # 통신 없는
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("n", type=int, nargs="?", default=20, help="조건마다 시험 횟수")
-    a.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    a.add_argument("--jobs", type=int, default=spare_jobs(), help="동시에 돌릴 비행 수. 하나가 메모리를 약 0.6GB 쓴다")
     a.add_argument("--policy", help="학습한 보정값 파일. 통신이 있는 조건에만 쓴다")
     a.add_argument("--seed", type=int, default=0, help="첫 seed")
     a.add_argument("--only", help="쉼표로 구분한 조건만. 예: random0.3,circle0.2")
