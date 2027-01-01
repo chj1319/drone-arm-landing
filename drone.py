@@ -90,6 +90,7 @@ class SelfFilter:
     그 뒤부터 다음 명령이 닿을 때까지는 보낸 명령으로 짐작한다(p, v, a). 늦게 온 화면은 찍힌 때의 추정과 비교해 고친다.
     """
     def __init__(self, lag):
+        self.seen = 0                   # 위치를 고친 횟수
         self.k = 1 - np.exp(-PC_DT / np.array(lag))       # 명령한 가속도가 실제로 나오기까지의 지연. 수평은 기체가 기울어야 해서 더 느리다
         self.cp, self.cv, self.ca, self.p, self.v, self.b, self.a = (np.zeros(3) for _ in range(7))
         self.us, self.old, self.ready = np.zeros((TELE + 1, 3)), np.zeros((PAST, 3)), False       # 보낸 명령(0번이 마지막), 지난 위치 추정(0번이 TELE 전)
@@ -116,7 +117,8 @@ class SelfFilter:
         age = max(age - TELE * PC_DT, 0.)
         i = min(age / PC_DT, PAST - 1.001); j = int(i)
         e = z - (self.old[j] + (i - j) * (self.old[j + 1] - self.old[j]))
-        dp, dv, db = SELF_K[:, None] * e
+        dp, dv, db = SELF_K[min(self.seen, len(SELF_K) - 1)] * e
+        self.seen += 1
         for n in range(PAST):
             s = age - n * PC_DT
             if s > 0:
@@ -124,22 +126,31 @@ class SelfFilter:
         self.cp, self.cv, self.b = self.old[0].copy(), self.cv + dv + db * age, self.b + db
 
 
-def _steady(noise=.004, shake=.3, drift=.4):
-    """SelfFilter의 이득. 위치 오차 noise [m], 모르는 흔들림 shake [m/s^2], 미는 힘이 변하는 정도 drift로 정한다."""
+def _self_gains(noise=.004, shake=.3, drift=.4, v0=(.3, .3, .8), b0=(.5, .5, 2.), count=30):
+    """SelfFilter의 이득 [화면 순서, (위치, 속도, 미는 힘), 축]. 위치 오차 noise [m], 모르는 흔들림 shake [m/s^2], 미는 힘이 변하는 정도 drift로 정한다.
+
+    처음 몇 장에서는 크게 고친다. 추력을 20% 잘못 알면 그 차이를 알아낼 때까지 초속 2m씩 빨라지며 떨어지기 때문이다.
+    v0, b0: 처음에 모르는 속도 [m/s]와 미는 힘 [m/s^2]의 크기.
+    """
     t = CAM_DT
     A, H = np.array([[1, t, t*t/2], [0, 1, t], [0, 0, 1.]]), np.array([1., 0, 0])
     g = np.array([t*t/2, t, 0]); Q = shake**2 * np.outer(g, g) + np.diag([0, 0, drift**2 * t])
-    P = np.eye(3)
-    for _ in range(3000):
-        P = A @ P @ A.T + Q
-        k = P @ H / (P[0, 0] + noise**2)
-        P = P - np.outer(k, H @ P)
-    return k
+    out = np.zeros((count, 3, 3))
+    for axis in range(3):
+        P = np.diag([noise**2, v0[axis]**2, b0[axis]**2])
+        for n in range(3000):
+            P = A @ P @ A.T + Q
+            k = P @ H / (P[0, 0] + noise**2)
+            P = P - np.outer(k, H @ P)
+            if n < count:
+                out[n, :, axis] = k
+        out[-1, :, axis] = k
+    return out
 
 
 TELE = 2                           # 드론이 보낸 자세가 PC에서 쓰이기까지 [PC_DT]. 40ms
 PAST = 36                          # 지난 추정을 기억할 개수(0.72초). 카메라 지연이 이보다 길면 안 된다
-SELF_K = _steady()
+SELF_K = _self_gains()
 
 
 class PadFilter:
@@ -254,6 +265,7 @@ class Pilot:
     TOUCH, FADE = .012, 1.          # 이 높이부터는 추력을 조금씩 줄이며 가라앉다가, 이 시간이 지나면 끈다 [m], [s]
     EASE, GROW = .7, 2.             # 줄이는 추력: 처음 [m/s^2], 늘어나는 빠르기 [m/s^3]
     HIDE = .4       # 태그가 이보다 오래 안 보이면 하강을 멈추고 올라가 다시 찾는다 [s]. 바로 위에서는 그대로 내려앉는다
+    BLIND = .1      # 정렬 중에 낮은 곳에서 이보다 오래 안 보이면 CLIMB로 올라가 화면에 다시 넣는다 [s]
     LOST, CUT, FALL = .8, 2., 1.5   # LOST초 안 보이면 수평을 잡고 추력을 FALL [m/s^2]만큼 줄여 내려오고, CUT초가 넘으면 모터를 끈다
     RATE, RATE_LOW, CLIMB = .2, .12, .5     # 하강할 때(높은 곳, 낮은 곳)와 다시 올라갈 때의 속도 [m/s]
 
@@ -332,6 +344,8 @@ class Pilot:
                 floor = max(floor, self.SAFE)
             if self.h < floor:
                 self.h, vz = min(h0 + self.CLIMB * dt, floor), min(.8 * self.CLIMB, (floor - self.h) / .1)
+        if self.state != "하강" and foot < .5 * self.HOVER and t - self.last_seen > self.BLIND:
+            self.h, vz = max(self.h, min(h0 + self.CLIMB * dt, self.HOVER)), max(vz, self.CLIMB)
         self.tilt = self.TILT_LOW + (self.TILT - self.TILT_LOW) * min(max((foot / L - .2) / .4, 0.), 1.)
         target = pad + [0, 0, self.h + self.leg]
         ep = clamp(target - p, -.4, .4)

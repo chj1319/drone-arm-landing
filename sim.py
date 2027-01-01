@@ -105,8 +105,8 @@ class Sim:
             kf.see_position(pp, LINK_DELAY, .005)       # 패드의 위치는 팔의 관절 각도로 안다
             kf.see_velocity(pv, LINK_DELAY, .02)
         while self.frames and self.frames[0][0] <= t:
-            came, rel = self.frames.pop(0)
-            age = t - came + self.guess
+            came, rel, late = self.frames.pop(0)
+            age = t - came + self.guess + (late - self.cam_late - AF.CAM_JIT / 2 if AF.CAM_STAMP else 0.)
             if rel is not None:             # 패드가 드론에서 rel만큼 떨어져 보였으니, 드론은 패드에서 그 반대쪽에 있다
                 self.me.see(kf.ago(age) - rel, age)
                 k.last_seen = t
@@ -205,7 +205,7 @@ class Sim:
                 self.verr.append(np.linalg.norm(rel - (pad_true - d.xpos[bid])))
             late = self.cam_late + rng.uniform(0, AF.CAM_JIT)
             if rng.uniform() >= AF.CAM_MISS:
-                self.frames.append((t + late, rel))
+                self.frames.append((t + late, rel, late))
 
         self.feel(pad_true, true_R)
         while self.orders and self.orders[0][0] <= t:

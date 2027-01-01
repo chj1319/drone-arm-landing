@@ -75,6 +75,7 @@ CAM_FOVY = float(np.degrees(2 * np.arctan(np.tan(np.radians(CAM_DIAG / 2)) * CAM
 CAM_DT = .05                            # 20장/초. QVGA를 Wi-Fi로 보낸 측정 20~25장/초
 CAM_LATE, CAM_JIT = (.08, .18), .03     # 찍은 뒤 위치 계산이 끝나기까지 [s]. 앞은 비행마다, 뒤는 장마다 달라진다
 CAM_LATE_TRAIN = (.08, .45)             # 학습할 때 섞는 지연. 실제 지연을 아직 모르므로 넓게 잡는다
+CAM_STAMP = True                        # 드론이 화면마다 찍은 시각을 함께 보내서, PC가 화면마다 다른 지연을 안다
 CAM_MISS = .05                          # Wi-Fi에서 사라지거나 깨지는 화면의 비율
 CAM_EXPO, CAM_READ = (.005, .015), .04  # 노출 시간(비행마다 다름)과, 화면 맨 윗줄부터 아랫줄까지 찍는 데 걸리는 시간 [s]
 CAM_JPEG = 30                           # JPEG 화질(0~100)
