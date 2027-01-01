@@ -22,19 +22,24 @@ RATE = np.array([4., 4., 1.])      # 최대 회전 속도 [rad/s]
 
 class Vision:
     """드론 카메라 한 장에서 패드 중심의 위치를 잰다(드론 몸체 좌표)."""
-    def __init__(self, cam=AIRFRAME.cam):
-        self.cam, self.last = cam, ((), None)
+    def __init__(self, cam=AIRFRAME.cam, first=0):
+        """first: 이 패드의 첫 마커 번호. 패드가 여러 개면 마커 번호로 구분한다."""
+        self.cam, self.last, self.first = cam, ((), None), first
         p = cv2.aruco.DetectorParameters()
         p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.det = cv2.aruco.ArucoDetector(DICT, p)
 
     def __call__(self, img):
         """흑백 화면 -> 패드 중심. 못 찾으면 None."""
-        self.last = corners, ids, _ = self.det.detectMarkers(img)
+        self.last = self.det.detectMarkers(img)
+        return self.locate(*self.last[:2])
+
+    def locate(self, corners, ids):
+        """찾은 마커들 -> 패드 중심."""
         obj, pix = [], []
         for c, i in zip(corners, () if ids is None else ids.ravel()):
-            if int(i) in MARKERS:
-                obj.append(marker_corners(int(i))); pix.append(c.reshape(4, 2))
+            if int(i) - self.first in MARKERS:
+                obj.append(marker_corners(int(i) - self.first)); pix.append(c.reshape(4, 2))
         if not obj:
             return None
         obj, pix = np.vstack(obj), np.vstack(pix).astype(float)
@@ -45,12 +50,12 @@ class Vision:
         err = np.linalg.norm(cv2.projectPoints(obj, rv, tv, K, None)[0].reshape(-1, 2) - pix, axis=1).mean()
         return None if err > 5. or not .005 < tv[2, 0] < 3 else R_BC @ tv.ravel() - [0, 0, self.cam]
 
-    def spoil(self, rgb, x, R, v, om, expo, rng):
+    def spoil(self, rgb, x, R, v, om, expo, rng, color=False):
         """깨끗하게 그린 화면을 실제 카메라처럼 망가뜨린다: 줄마다 찍히는 때가 다르고(롤링 셔터), 노출 동안 번지고, 잡음과 JPEG 자국이 생긴다.
 
-        x, R, v, om: 패드에서 본 드론의 위치, 자세, 속도, 회전 속도(몸체 좌표).
+        x, R, v, om: 패드에서 본 드론의 위치, 자세, 속도, 회전 속도(몸체 좌표). color=True면 컬러(RGB)로 돌려준다.
         """
-        g = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (CAM_W, CAM_H), interpolation=cv2.INTER_AREA)
+        g = cv2.resize(rgb if color else cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (CAM_W, CAM_H), interpolation=cv2.INTER_AREA)
         def view(x, R):                 # 패드 평면 -> 화면
             Rc = R_BC @ R.T
             return K @ np.column_stack([Rc[:, 0], Rc[:, 1], -Rc @ (x - R[:, 2] * self.cam)])
@@ -59,12 +64,12 @@ class Vision:
         q = GRID @ M.T
         flow = (q[..., :2] / q[..., 2:] - GRID[..., :2]) / e       # 1초에 움직이는 화소
         late = (GRID[..., 1] / CAM_H - .5) * CAM_READ
-        out = np.zeros((CAM_H, CAM_W), np.float32)
+        out = np.zeros(g.shape, np.float32)
         for s in (-.4, -.2, 0., .2, .4):
             m = np.float32(GRID[..., :2] + flow * (late + s * expo)[..., None])
             out += cv2.remap(g, m[..., 0], m[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         out = np.clip(out / 5 * .8 + 20 + rng.normal(0, 4, out.shape), 0, 255).astype(np.uint8)
-        return cv2.imdecode(cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, CAM_JPEG])[1], cv2.IMREAD_GRAYSCALE)
+        return cv2.imdecode(cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, CAM_JPEG])[1], cv2.IMREAD_COLOR if color else cv2.IMREAD_GRAYSCALE)
 
     @staticmethod
     def sigma(z):
@@ -109,15 +114,16 @@ class SelfFilter:
         self.p, self.v, self.a = p, v, a
         self.old = np.vstack([self.cp, self.old[:-1]])
 
-    def see(self, z, age):
-        """age초 전에 찍은 위치 z."""
+    def see(self, z, age, gains=None):
+        """age초 전에 찍은 위치 z. gains: 쓸 이득(기본은 SELF_K)."""
         if not self.ready:
             self.p, self.cp, self.old, self.ready = z.copy(), z.copy(), np.tile(z, (PAST, 1)), True
             return
         age = max(age - TELE * PC_DT, 0.)
         i = min(age / PC_DT, PAST - 1.001); j = int(i)
         e = z - (self.old[j] + (i - j) * (self.old[j + 1] - self.old[j]))
-        dp, dv, db = SELF_K[min(self.seen, len(SELF_K) - 1)] * e
+        gains = SELF_K if gains is None else gains
+        dp, dv, db = gains[min(self.seen, len(gains) - 1)] * e
         self.seen += 1
         for n in range(PAST):
             s = age - n * PC_DT
@@ -204,20 +210,20 @@ def gains(f):
 
 class Flight:
     """목표 가속도 -> 자세와 추력 명령(PC) -> 모터 4개 추력(드론)."""
-    def __init__(self, m, f=AIRFRAME):
+    def __init__(self, m, f=AIRFRAME, name="uav"):
         self.m, self.max = m, f.thrust
         self.kw, self.ka = gains(f)
-        b = m.body("uav").id
+        b = m.body(name).id
         R = np.zeros(9); mujoco.mju_quat2Mat(R, m.body_iquat[b]); R = R.reshape(3, 3)
         self.mass, self.J = m.body_mass[b], R @ np.diag(m.body_inertia[b]) @ R.T
         com = m.body_ipos[b]
         A = np.zeros((4, 4))
         for i in range(4):
-            p = m.site(f"uav_thrust{i+1}").pos - com
-            A[:, i] = [1, p[1], -p[0], m.actuator(f"uav_thrust{i+1}").gear[5]]
+            p = m.site(f"{name}_thrust{i+1}").pos - com
+            A[:, i] = [1, p[1], -p[0], m.actuator(f"{name}_thrust{i+1}").gear[5]]
         self.Ainv = np.linalg.inv(A)
         self.spin = np.zeros(3)         # 모터 힘 차이를 메우는 회전 가속도(적분)
-        self.act = [m.actuator(f"uav_thrust{i+1}").id for i in range(4)]
+        self.act = [m.actuator(f"{name}_thrust{i+1}").id for i in range(4)]
 
     def aim(self, acc, tilt=20.):
         """PC: 목표 가속도 -> 추력 벡터 [N]. 방향이 자세 명령, 길이가 추력 명령이다."""

@@ -1,0 +1,4 @@
+# 드론 여러 대 + VLM + VLA. 시험한 버전: Python 3.12, lerobot 0.7.1, transformers 5.22.2, torch 2.15.0, mujoco 4.2.0
+# lerobot이 쓰는 torch 버전이 달라서 GPU 학습(requirements-gpu.txt)과는 가상 환경을 따로 만든다
+-r requirements.txt
+lerobot[smolvla]

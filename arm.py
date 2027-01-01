@@ -10,19 +10,22 @@ LAG = H.SERVO_DAMP / H.SERVO_KP         # 관절이 속도에 비례해 늦는 �
 
 
 class Arm:
-    def __init__(self, model, data):
-        self.m, self.d = model, data
+    def __init__(self, model, data, name="", base=(0., 0., 0.)):
+        """name: 팔이 여러 대일 때 이름 앞에 붙는 말(예: "a0_"), base: 팔 받침의 위치 [m]."""
+        self.m, self.d, self.home = model, data, HOME + base
         self.k = mujoco.MjData(model)        # 역기구학 계산용 사본
-        self.site = model.site("pad_top").id
+        self.site = model.site(name + "pad_top").id
         self.jp, self.jr = np.zeros((3, model.nv)), np.zeros((3, model.nv))
-        self.joints = [model.joint(j).id for j in H.JOINTS]
-        self.links = [model.jnt_bodyid[j] for j in self.joints] + [model.body("pad").id]
+        self.joints = [model.joint(name + j).id for j in H.JOINTS]
+        self.links = [model.jnt_bodyid[j] for j in self.joints] + [model.body(name + "pad").id]
+        self.iq, self.iv = [model.jnt_qposadr[j] for j in self.joints], [model.jnt_dofadr[j] for j in self.joints]
+        self.iu = [model.actuator(name + j).id for j in H.JOINTS]
         self.q = self._solve_home()
-        data.qpos[:N] = self.q
-        data.ctrl[:N] = self.q + self.sag()
+        data.qpos[self.iq] = self.q
+        data.ctrl[self.iu] = self.q + self.sag()
 
     def _err(self, q, target):
-        self.k.qpos[:N] = q
+        self.k.qpos[self.iq] = q
         mujoco.mj_kinematics(self.m, self.k)
         mujoco.mj_comPos(self.m, self.k)
         R = self.k.site_xmat[self.site].reshape(3, 3)
@@ -31,7 +34,7 @@ class Arm:
 
     def _dq(self, vec, damp=1e-4):
         mujoco.mj_jacSite(self.m, self.k, self.jp, self.jr, self.site)
-        J = np.vstack([self.jp[:, :N], self.jr[:2, :N]])
+        J = np.vstack([self.jp[:, self.iv], self.jr[:2, self.iv]])
         return J.T @ np.linalg.solve(J @ J.T + damp * np.eye(5), vec)
 
     def sag(self):
@@ -47,21 +50,21 @@ class Arm:
         """팔이 전부 패드 아래에 있는 자세(미리 찾아 둔 값)를 다듬는다."""
         q = H.START_Q.copy()
         for _ in range(50):
-            q = q + self._dq(np.r_[self._err(q, HOME)], 1e-6)
-        self._err(q, HOME)
+            q = q + self._dq(np.r_[self._err(q, self.home)], 1e-6)
+        self._err(q, self.home)
         return q
 
     def track(self, p, v, dt):
         """목표 위치 p, 속도 v를 관절 명령으로 바꾼다."""
         ep, er = self._err(self.q, p)
         dq = np.clip(self._dq(np.r_[v + 5 * ep, 5 * er]), -H.SERVO_SPEED, H.SERVO_SPEED)
-        self.d.ctrl[:N] = self.q + dq * dt + LAG * dq + self.sag()
+        self.d.ctrl[self.iu] = self.q + dq * dt + LAG * dq + self.sag()
         self.q = self.q + dq * dt
 
     def report(self):
         """실제 관절 각도로 계산한 패드 위치와 속도(드론에 무선으로 보내는 값)."""
         mujoco.mj_jacSite(self.m, self.d, self.jp, None, self.site)
-        return self.d.site_xpos[self.site].copy(), self.jp[:, :N] @ self.d.qvel[:N]
+        return self.d.site_xpos[self.site].copy(), self.jp[:, self.iv] @ self.d.qvel[self.iv]
 
 
 class Catch:

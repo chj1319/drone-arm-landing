@@ -59,6 +59,11 @@ class Sim:
         x, y, z = rng.uniform(*AF.START)
         d.qpos[q0:q0+7] = [HOME[0] + x, y * rng.choice([-1, 1]), z, 1, 0, 0, 0]
         mujoco.mj_forward(m, d)
+        self.catch, self.calls, self.call = Catch(), [], None
+        self.randomize(rng)
+
+    def randomize(self, rng):
+        """드론의 상태를 처음으로 돌리고, 비행마다 달라지는 값을 새로 뽑는다."""
         self.pilot = Pilot(self.f); self.fly.spin = np.zeros(3)
         self.sync, self.expo = rng.uniform(-AF.ATT_SYNC, AF.ATT_SYNC), rng.uniform(*AF.CAM_EXPO)
         self.cam_late, self.wifi_late = rng.uniform(*AF.CAM_LATE), rng.uniform(*AF.WIFI_LATE)
@@ -74,8 +79,9 @@ class Sim:
         self.gust, self.mail, self.frames, self.log, self.verr = np.zeros(3), [], [], [], []
         self.thrust = np.full(4, self.fly.mass * 9.81 / 4)
         self.on, self.rel_v, self.hit, self.spot = False, np.zeros(3), np.zeros(3), np.zeros(2)
+        self.t0 = 0.                        # 착륙을 시작한 시각
         self.n, self.t_land, self.crashed, self.done = 0, None, False, False
-        self.catch, self.arm_info, self.calls, self.call = Catch(), np.zeros(9), [], None
+        self.arm_info = np.zeros(9)
         self.low, self.lean = False, 0.
         self.me = SelfFilter([self.pilot.lead, self.pilot.lead, self.f.motor_lag])
         self.ups = [np.array([0., 0., 1.])] * (TELE + 1)
@@ -122,7 +128,7 @@ class Sim:
 
     def think(self, act=None):
         """PC, 50Hz: 착륙 판단과 비행 제어. 자세와 추력 명령을 Wi-Fi로 보낸다. act는 더할 보정값 [수평 가속도 x, y, 하강 속도]."""
-        k, t, rng = self.pilot, self.d.time, self.rng
+        k, t = self.pilot, self.d.time
         if not self.me.ready:
             acc = np.zeros(3)
         elif t - k.last_seen > k.LOST and k.state != "착지" and k.drop is None:      # 패드를 못 보는 채로 날아가 버리지 않게 한다
@@ -131,13 +137,17 @@ class Sim:
             acc = k.step(t, PC_DT, self.p, self.v, float(np.degrees(np.arccos(min(self.up[2], 1.)))), self.me.b[2], act)
             if acc is not None:
                 acc[2] -= self.rise
-        f = np.zeros(3) if acc is None else self.fly.aim(acc, k.tilt)
-        self.u = f / self.fly.mass - GRAVITY
-        late = self.wifi_late + rng.uniform(0, AF.WIFI_JIT)
-        if rng.uniform() >= AF.WIFI_MISS or acc is None:       # 모터를 끄는 명령은 받을 때까지 되풀이한다고 본다
-            self.orders.append((t + late, f))
+        self.send(np.zeros(3) if acc is None else self.fly.aim(acc, k.tilt))
         if k.state == "착지" and self.t_land is None:
             self.t_land = t
+
+    def send(self, f):
+        """PC: 추력 벡터 f [N]를 Wi-Fi로 보낸다. 0이면 모터를 끄라는 명령이다."""
+        rng = self.rng
+        self.u = f / self.fly.mass - GRAVITY
+        late = self.wifi_late + rng.uniform(0, AF.WIFI_JIT)
+        if rng.uniform() >= AF.WIFI_MISS or not f.any():       # 모터를 끄는 명령은 받을 때까지 되풀이한다고 본다
+            self.orders.append((self.d.time + late, f))
 
     def move_arm(self, t, dt):
         """패드의 다음 목표. 팔이 돕는 모드에서는 드론이 무선으로 보낸 요청에 맞춰 궤적에서 조금 벗어난다."""
