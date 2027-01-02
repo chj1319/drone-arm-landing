@@ -33,7 +33,7 @@ def fly(fl, seed, goal_by, nav, speed, vla=None, keep=False, motion="random", mo
     wait, out = 1., dict(seed=seed, colors=colors, items=items)
     if goal_by == "vlm":
         t0 = time.time()
-        pads = vlm.read_pads(fl.surveys(), fl.count, model)
+        pads = vlm.read_pads(fl.surveys(), fl.count, model, fl.find)
         plan = vlm.assign(text, pads, range(1, fl.count + 1), model)
         wait = min(time.time() - t0, 6.)
         out.update(text=text, pads=pads, plan_ok=plan is not None and good(plan), think=wait)
@@ -61,6 +61,7 @@ def main():
     a.add_argument("--n", type=int, default=10)
     a.add_argument("--seed", type=int, default=1000)
     a.add_argument("--speed", type=float, default=.1, help="패드 최고 속도 [m/s]")
+    a.add_argument("--pad", choices=("tag", "h"), default="tag", help="패드 그림: ArUco 태그 또는 헬기장 H")
     a.add_argument("--weights")
     a.add_argument("--video")
     a.add_argument("--out", help="비행마다의 결과를 적을 파일(.jsonl)")
@@ -69,7 +70,7 @@ def main():
     if o.nav == "vla":
         from vla import VLA, WEIGHTS
         vla = VLA(o.weights or WEIGHTS)
-    fl, rows = Fleet(), []
+    fl, rows = Fleet(look=o.pad), []
     for s in range(o.seed, o.seed + o.n):
         r = fly(fl, s, o.goal, o.nav, o.speed, vla, bool(o.video)); rows.append(r)
         if o.out:

@@ -29,8 +29,8 @@ class Vision:
         p.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.det = cv2.aruco.ArucoDetector(DICT, p)
 
-    def __call__(self, img):
-        """흑백 화면 -> 패드 중심. 못 찾으면 None."""
+    def __call__(self, img, R_guess=None, near=None):
+        """흑백 화면 -> 패드 중심. 못 찾으면 None. R_guess(패드에서 본 드론의 자세. 팔과 드론이 보고한 값)와 near(패드가 있을 만한 곳, 몸체 좌표)는 태그 없는 패드에서만 쓴다."""
         self.last = self.det.detectMarkers(img)
         return self.locate(*self.last[:2])
 

@@ -22,7 +22,7 @@ import numpy as np
 import hardware as AF
 from arm import HOME, Arm, Catch, Motion
 from drone import CORNERS, GRAVITY, K, PC_DT, R_BC, Flight, PadFilter, Pilot, Vision, _self_gains, clamp, ground_rise
-from hardware import AIRFRAME, CAM_DT, MAX_SIDE, MAX_SINK, MAX_TILT
+from hardware import AIRFRAME, CAM_DT, CAM_W, PAD_HALF, MAX_SIDE, MAX_SINK, MAX_TILT
 from policy import Policy, observe
 from scene import DICT, HERE, add_drone, add_pad_look, arm_with_pad, pad_image, stage
 from sim import LINK_DELAY, LINK_DT, POLICY_EVERY, Sim, rotvec
@@ -55,7 +55,7 @@ def floor_tags(n=N):
     return {FLOOR_ID + i: xy for i, xy in enumerate([(x, y) for y in (-.46, .46) for x in xs])}
 
 
-def build_fleet(n=N, f=AIRFRAME):
+def build_fleet(n=N, f=AIRFRAME, look="tag"):
     G = mujoco.mjtGeom
     s = mujoco.MjSpec()
     stage(s)
@@ -71,7 +71,7 @@ def build_fleet(n=N, f=AIRFRAME):
             pad.add_geom(name=name, type=kind, size=size, pos=[0, 0, top + z], rgba=rgba, mass=0, contype=0, conaffinity=0)
         s.attach(arm, prefix=f"a{j}_", frame=s.worldbody.add_frame(pos=base))
         for c, rgb in COLORS.items():
-            add_pad_look(s, f"pad{j}_{c}", pad_image(800, j * PER_PAD, rgb))
+            add_pad_look(s, f"pad{j}_{c}", pad_image(800, j * PER_PAD, rgb, look))
         s.geom(f"a{j}_pad").material = f"pad{j}_yellow"
     for i, (x, y) in floor_tags(n).items():
         img = np.full((320, 320), 255, np.uint8); img[25:-25, 25:-25] = cv2.aruco.generateImageMarker(DICT, i, 270)
@@ -101,7 +101,11 @@ class Bay:
         m = fleet.m
         self.padg = m.geom(f"a{j}_pad").id
         self.items = {k: m.geom(f"a{j}_{k}").id for k in ITEMS}
-        self.eye = Vision(fleet.f.cam, j * PER_PAD)
+        if fleet.look == "tag":
+            self.eye = Vision(fleet.f.cam, j * PER_PAD)
+        else:
+            from padnet import PadVision
+            self.eye = PadVision(fleet.f.cam, fleet.look)
 
     def reset(self, motion, speed, rng, color, item):
         m, f = self.fleet.m, self.fleet
@@ -179,8 +183,13 @@ class Craft(Sim):
         pad, moving = d.site_xpos[b.arm.site], b.arm.report()[1] if self.bay else 0.
         rgb = fl.photo(self.cam_name, 2 * AF.CAM_W, 2 * AF.CAM_H)
         self.shot = b.eye.spoil(rgb, x - [pad[0], pad[1], pad[2]], R, v - moving, om, self.expo, self.eye_rng, color=True)
-        corners, ids, _ = b.eye.det.detectMarkers(cv2.cvtColor(self.shot, cv2.COLOR_RGB2GRAY))
-        self.seen_tags = corners
+        gray = cv2.cvtColor(self.shot, cv2.COLOR_RGB2GRAY)
+        if self.bay and fl.look != "tag":           # 번호가 없으므로 맡은 패드가 있을 자리의 것만 쓴다
+            c, s, w = np.cos(self.psi), np.sin(self.psi), self.bay.kf.x[0] - self.me.p
+            R_known = self.tip @ R
+            rel = b.eye.fit(b.eye.ask(gray), d.site_xmat[b.arm.site].reshape(3, 3).T @ R_known, near=R_known.T @ [c * w[0] + s * w[1], c * w[1] - s * w[0], w[2]])
+            return rel if rel is None else ("패드", rel, None, None)
+        corners, ids, _ = fl.det.detectMarkers(gray)
         if self.bay:
             rel = b.eye.locate(corners, ids)
             return rel if rel is None else ("패드", rel, None, None)
@@ -287,9 +296,11 @@ class Craft(Sim):
 
 class Fleet:
     """드론 n대와 팔 n대. reset() 뒤에 run(길잡이)으로 끝까지 돌린다."""
-    def __init__(self, n=N, f=AIRFRAME, policy=os.path.join(HERE, "policy_joint.npz")):
-        self.count, self.f = n, f
-        self.m = build_fleet(n, f); self.d = mujoco.MjData(self.m)
+    def __init__(self, n=N, f=AIRFRAME, policy=os.path.join(HERE, "policy_joint.npz"), look="tag"):
+        """look: 패드 그림. "h"면 태그 대신 헬기장 H이고, 신경망(padnet.py)이 패드를 찾는다. 바닥 태그는 그대로 쓴다."""
+        self.count, self.f, self.look, self.det = n, f, look, Vision(f.cam).det
+        self.find = None if look == "tag" else self.find_pads      # vlm.crops가 쓴다
+        self.m = build_fleet(n, f, look); self.d = mujoco.MjData(self.m)
         self.bays = [Bay(self, j) for j in range(n)]
         self.crafts = [Craft(self, i) for i in range(n)]
         self.brain, self.cams = Policy(policy), {}
@@ -333,6 +344,26 @@ class Fleet:
         img = cv2.GaussianBlur(img, (0, 0), .8) * .8 + 20 + c.eye_rng.normal(0, 4, img.shape)
         buf = cv2.imencode(".jpg", np.clip(img, 0, 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 50])[1]
         return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+    def find_pads(self, photo):
+        """태그 없는 패드가 survey() 사진의 어디에 있는지: 바닥 태그로 사진 찍은 자리를 알아내고, 팔이 보고한 패드 위치를 비춰 본다.
+
+        패드마다 네 모서리(왼쪽 위부터 시계 방향)의 화소, 사진에 다 들어오지 않았으면 None.
+        """
+        k = photo.shape[1] / CAM_W
+        corners, ids, _ = self.det.detectMarkers(cv2.cvtColor(photo, cv2.COLOR_RGB2GRAY))
+        got = [(self.tag_pts[int(i)], c.reshape(4, 2)) for c, i in zip(corners, () if ids is None else ids.ravel()) if int(i) in self.tag_pts]
+        if not got:
+            return [None] * self.count
+        obj = np.column_stack([np.vstack([g[0] for g in got]), np.zeros(4 * len(got))])        # 바닥 태그가 놓인 면이 z = 0
+        big = K * [[k, k, k], [k, k, k], [1, 1, 1]]; big[:2, 2] += (k - 1) / 2
+        ok, rv, tv = cv2.solvePnP(obj, np.vstack([g[1] for g in got]).astype(float), big, None, flags=cv2.SOLVEPNP_IPPE)
+        out = []
+        for b in self.bays:
+            box = b.arm.report()[0] - [0, 0, FLOOR_Z + .001] + b.rng.normal(0, .003, 3) + np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]]) * PAD_HALF
+            q = cv2.projectPoints(box, rv, tv, big, None)[0].reshape(4, 2) if ok else np.full((4, 2), -1e3)
+            out.append(q if (q > 0).all() and (q < [photo.shape[1], photo.shape[0]]).all() else None)
+        return out
 
     def locate_floor(self, corners, ids, cam, R_guess):
         """바닥 태그들 -> ('바닥', 드론에서 기준점까지(몸체 좌표), 기준점의 위치, 드론이 아는 방향의 오차)."""
@@ -458,9 +489,10 @@ def main():
     a.add_argument("--trials", type=int, default=1)
     a.add_argument("--motion", choices=["static", "line", "circle", "random"], default="random")
     a.add_argument("--speed", type=float, default=.1)
+    a.add_argument("--pad", choices=("tag", "h"), default="tag", help="패드 그림: ArUco 태그 또는 헬기장 H")
     a.add_argument("--video")
     o = a.parse_args()
-    fl = Fleet()
+    fl = Fleet(look=o.pad)
     good = 0
     for seed in range(o.seed, o.seed + o.trials):
         fl.reset(seed, o.motion, o.speed, keep=bool(o.video))

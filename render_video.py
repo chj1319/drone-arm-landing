@@ -104,7 +104,7 @@ def _chunk(a):
     """프레임 묶음 하나를 그린다."""
     scene, frames, idx, part = a
     log, dt = scene["log"], scene["log"][1]["t"] - scene["log"][0]["t"]
-    m = build(DRONES.get(scene.get("drone"), AIRFRAME)); d = mujoco.MjData(m)
+    m = build(DRONES.get(scene.get("drone"), AIRFRAME), scene.get("look", "tag")); d = mujoco.MjData(m)
     main = mujoco.Renderer(m, H, W)
     F = mujoco.mjtRndFlag
     main.scene.flags[F.mjRND_FOG] = 1

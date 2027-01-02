@@ -43,9 +43,10 @@ if __name__ == "__main__":
     a.add_argument("--catch", action="store_true", help="팔이 착지를 돕는다")
     a.add_argument("--fast", action="store_true", help="카메라 화면 대신 오차를 섞은 위치값 사용")
     a.add_argument("--drone", choices=[*sim.AF.DRONES, "random"], default="flix", help="기체. random은 seed마다 크기, 무게, 힘이 다르다")
+    a.add_argument("--pad", choices=sim.LOOKS, default="tag", help="패드 그림: tag는 ArUco 태그, h는 헬기장 H, plain은 테두리 띠만(신경망을 따로 학습해야 한다)")
     o = a.parse_args()
     cases = [(m, s) for m, s in LINK if not o.only or f"{m}{s}" in o.only.split(",")]
-    todo = [dict(motion=m, speed=s, seed=o.seed + k, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone) for m, s in cases for k in range(o.n)]
+    todo = [dict(motion=m, speed=s, seed=o.seed + k, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone, look=o.pad) for m, s in cases for k in range(o.n)]
     with get_context("spawn").Pool(o.jobs) as p:
         res = []
         for r in p.imap(job, todo):

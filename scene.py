@@ -12,6 +12,8 @@ RIM = .1 * PAD_HALF        # 패드 테두리 띠의 폭 [m]
 MARKERS = {i: (x * L, y * L, s * L) for i, (x, y, s) in enumerate(
     [(-.17, .17, .20), (.17, .17, .20), (.17, -.17, .20), (-.17, -.17, .20), (0., 0., .08)]
     + [(sx * r, sy * r, .06) for r in (.09, .17) for sx, sy in ((1, 0), (0, 1), (-1, 0), (0, -1))])}
+# H 그림의 치수 [m]: 원의 안팎 반지름, 다리의 안팎 x, 다리 길이의 절반, 가로대 두께의 절반. 닿기 직전(렌즈 높이 2cm)에도 가로대와 다리 안쪽이 보이는 크기다
+H_RING, H_LEG, H_TALL, H_BAR = (.092, .106), (.020, .044), .062, .008
 DICT = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)      # 앞의 50개는 4X4_50과 같다
 
 
@@ -25,14 +27,22 @@ def marker_corners(i):
 PAD_QUAT = [0, .70710678, 0, .70710678]     # 패드 좌표축: x는 손목 쪽, z는 위
 
 
-def pad_image(px=1200, first=0, tint=None):
-    """first: 첫 마커 번호, tint: 마커 사이 바탕색(RGB). 마커가 읽히도록 밝은 색만 쓴다."""
+LOOKS = ("tag", "h", "plain")              # 패드 그림: ArUco 태그, 헬기장처럼 원 안의 H, 테두리 띠만
+
+
+def pad_image(px=1200, first=0, tint=None, look="tag"):
+    """first: 첫 마커 번호, tint: 그림 사이 바탕색(RGB). 그림이 보이도록 밝은 색만 쓴다. look: LOOKS 중 하나."""
     img = np.full((px, px), 255, np.uint8)
     k = px / (2 * PAD_HALF)
-    for i, (x, y, s) in MARKERS.items():
-        n = int(round(s * k))
-        u, v = int(round((x + PAD_HALF) * k - n / 2)), int(round((PAD_HALF - y) * k - n / 2))
-        img[v:v+n, u:u+n] = cv2.aruco.generateImageMarker(DICT, first + i, n)
+    if look == "tag":
+        for i, (x, y, s) in MARKERS.items():
+            n = int(round(s * k))
+            u, v = int(round((x + PAD_HALF) * k - n / 2)), int(round((PAD_HALF - y) * k - n / 2))
+            img[v:v+n, u:u+n] = cv2.aruco.generateImageMarker(DICT, first + i, n)
+    elif look == "h":
+        y, x = (px / 2 - .5 - np.mgrid[:px, :px][0]) / k, (np.mgrid[:px, :px][1] - px / 2 + .5) / k
+        r, ax, ay = np.hypot(x, y), np.abs(x), np.abs(y)
+        img[(r > H_RING[0]) & (r < H_RING[1]) | (ax > H_LEG[0]) & (ax < H_LEG[1]) & (ay < H_TALL) | (ax < H_LEG[1]) & (ay < H_BAR)] = 0
     rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
     if tint is not None:
         rgb[img == 255] = tint
@@ -131,9 +141,9 @@ def arm_with_pad():
     return s
 
 
-def build(f=AIRFRAME):
+def build(f=AIRFRAME, look="tag"):
     s = arm_with_pad()
-    add_pad_look(s, "pad", pad_image())
+    add_pad_look(s, "pad", pad_image(look=look))
     stage(s)
     add_drone(s, f)
     return s.compile()

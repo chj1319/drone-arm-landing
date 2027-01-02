@@ -24,14 +24,14 @@ def page(img, text, size):
 def main():
     out = os.path.join(HERE, "models", "pad")
     n = int(round(2 * PAD_HALF * 1000 * MM)); n -= n % 2
-    pads = []
-    for j, (name, tint) in enumerate(list(COLORS.items())[:N]):
-        full, h = pad_image(n, j * PER_PAD, tint), n // 2
-        pads += [page(full[r * h:(r + 1) * h, c * h:(c + 1) * h], f"pad {j + 1} {name}  {2 * r + c + 1}/4  print at 100%", (210, 297)) for r in (0, 1) for c in (0, 1)]
+    pads = {"tag": [], "h": []}
+    for look, j, (name, tint) in [(k, j, c) for k in pads for j, c in enumerate(list(COLORS.items())[:N])]:
+        full, h = pad_image(n, j * PER_PAD, tint, look), n // 2
+        pads[look] += [page(full[r * h:(r + 1) * h, c * h:(c + 1) * h], f"pad {j + 1} {name}  {2 * r + c + 1}/4  print at 100%", (210, 297)) for r in (0, 1) for c in (0, 1)]
     k = int(round(FLOOR_TAG * 1000 * MM))
     floor = [page(cv2.cvtColor(cv2.aruco.generateImageMarker(DICT, i, k), cv2.COLOR_GRAY2RGB), f"floor {i}  center x {x * 100:+.1f} cm, y {y * 100:+.1f} cm  print at 100%", (297, 420))
              for i, (x, y) in floor_tags().items()]
-    for name, pages in (("fleet_pads_a4.pdf", pads), ("fleet_floor_a3.pdf", floor)):
+    for name, pages in (("fleet_pads_a4.pdf", pads["tag"]), ("fleet_pads_h_a4.pdf", pads["h"]), ("fleet_floor_a3.pdf", floor)):
         pages[0].save(os.path.join(out, name), save_all=True, append_images=pages[1:], resolution=DPI)
         print(name, len(pages), "장")
 

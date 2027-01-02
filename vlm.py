@@ -27,6 +27,7 @@ What is standing on the middle of the pad?
 - "ball": a shiny red ball
 - "cup": a purple cylinder-shaped cup
 Also give the color of the pad's background."""
+LOOK_H = LOOK.replace("small black square markers", "a big black letter H inside a black circle").replace("small black printed markers are", "printed letter H is")      # 태그 없는 패드
 PLAN = """Convert an operator's Korean command for landing drones into one target per drone.
 Drones: {drones}. There is a row of landing pads: {pads}.
 
@@ -61,8 +62,12 @@ def ask(prompt, schema, image=None, model=MODEL):
         return json.loads(json.load(f)["message"]["content"])
 
 
-def crops(photo, n, size=448):
-    """사진에서 패드를 하나씩 반듯하게 잘라 낸다. 어느 패드가 어디 있는지는 패드의 마커 번호로 안다."""
+def crops(photo, n, size=448, find=None):
+    """사진에서 패드를 하나씩 반듯하게 잘라 낸다. 어느 패드가 어디 있는지는 패드의 마커 번호로 안다. 태그 없는 패드면 find(Fleet.find_pads)가 알려 준다."""
+    if find is not None:
+        k, h = size / 2.3, size / 2
+        flat = np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * k + h
+        return [None if q is None else cv2.warpPerspective(photo, cv2.getPerspectiveTransform(np.float32(q), flat), (size, size), flags=cv2.INTER_CUBIC) for q in find(photo)]
     from fleet import PER_PAD
     from scene import DICT, MARKERS, PAD_HALF, marker_corners
     corners, ids, _ = cv2.aruco.ArucoDetector(DICT, cv2.aruco.DetectorParameters()).detectMarkers(cv2.resize(cv2.cvtColor(photo, cv2.COLOR_RGB2GRAY), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
@@ -78,15 +83,15 @@ def crops(photo, n, size=448):
     return out
 
 
-def read_pads(photos, n, model=MODEL):
+def read_pads(photos, n, model=MODEL, find=None):
     """드론마다 찍은 사진들 -> 왼쪽부터 [{"color", "object"}]. 앞 사진에서 못 찾은 패드는 다음 사진에서 찾고, 끝까지 못 찾으면 None."""
     views = [None] * n
     for photo in photos:
         if None not in [v if v is None else 1 for v in views]:
             break
-        views = [v if v is not None else c for v, c in zip(views, crops(photo, n))]
+        views = [v if v is not None else c for v, c in zip(views, crops(photo, n, find=find))]
     pad = dict(type="object", properties=dict(object=dict(type="string", enum=ITEMS), color=dict(type="string", enum=COLORS)), required=["object", "color"])
-    return [c if c is None else {k: v for k, v in sorted(ask(LOOK, pad, c, model).items())} for c in views]
+    return [c if c is None else {k: v for k, v in sorted(ask(LOOK if find is None else LOOK_H, pad, c, model).items())} for c in views]
 
 
 def settle(want, pads):
@@ -195,13 +200,13 @@ def main():
     fl = Fleet()
     if o.text:
         fl.reset(o.seed)
-        pads = read_pads(fl.surveys(), fl.count, o.model)
+        pads = read_pads(fl.surveys(), fl.count, o.model, fl.find)
         print("패드:", pads, "\n배정:", assign(o.text, pads, model=o.model)); return
     seen = solved = both = 0; t_see, t_plan = [], []
     for s in range(o.seed, o.seed + o.bench):
         colors, items, text, good = problem(s)
         fl.reset(s, colors=colors, items=items)
-        t0 = time.time(); pads = read_pads(fl.surveys(), fl.count, o.model); t1 = time.time()
+        t0 = time.time(); pads = read_pads(fl.surveys(), fl.count, o.model, fl.find); t1 = time.time()
         truth = [dict(color=c, object=i or "none") for c, i in zip(colors, items)]
         plan = assign(text, pads, model=o.model); t2 = time.time()
         known = plan if same(pads, truth) else assign(text, truth, model=o.model)        # 사진을 맞게 읽었다면 명령을 풀 수 있었는지

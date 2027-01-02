@@ -19,7 +19,7 @@ import numpy as np
 import hardware as AF
 from arm import HOME, Arm, Catch, Motion
 from drone import GRAVITY, PC_DT, TELE, Flight, Pilot, SelfFilter, Vision, ground_rise
-from scene import PAD_HALF, build
+from scene import LOOKS, PAD_HALF, build
 
 from hardware import CAM_DT, L, MAX_OFF, MAX_SIDE, MAX_SINK, MAX_SLIP, MAX_TILT
 LINK_DT, LINK_DELAY = .02, .02   # 팔 -> PC 통신 50Hz, 지연 20ms
@@ -38,17 +38,23 @@ class Sim:
 
     fast=True면 카메라 화면을 그리지 않고, 실제 인식기에서 잰 만큼 오차를 섞은 패드 위치를 드론에 준다(학습용).
     """
-    def __init__(self, wind=AF.GUST, tmax=20., hold=4., fast=False, catch=False, frame=AF.AIRFRAME):
+    def __init__(self, wind=AF.GUST, tmax=20., hold=4., fast=False, catch=False, frame=AF.AIRFRAME, look="tag"):
+        """look: 패드 그림(scene.LOOKS). "tag"가 아니면 신경망(padnet.py)이 패드를 찾는다."""
         self.f = frame
         self.catch_on = catch               # 팔이 착지를 도울지
         self.wind, self.tmax, self.hold, self.fast = wind, tmax, hold, fast
-        self.m = m = build(frame); self.d = mujoco.MjData(m)
+        self.m = m = build(frame, look); self.d = mujoco.MjData(m)
         self.dt, self.bid = m.opt.timestep, m.body("uav").id
         j = m.joint(m.body_jntadr[self.bid])
         self.q0, self.v0 = j.qposadr[0], j.dofadr[0]
         self.rotors = [m.site(f"uav_thrust{i+1}").id for i in range(4)]
         self.legs = {m.geom(f"uav_leg{i}").id for i in range(4)}; self.padg = m.geom("pad").id
-        self.fly, self.eye, self.cam = Flight(m, frame), Vision(frame.cam), None
+        self.fly, self.cam = Flight(m, frame), None
+        if look == "tag" or fast:
+            self.eye = Vision(frame.cam)
+        else:
+            from padnet import PadVision
+            self.eye = PadVision(frame.cam, look)
 
     def reset(self, motion="static", speed=.1, seed=0):
         rng = self.rng = np.random.default_rng(seed)
@@ -94,14 +100,21 @@ class Sim:
         pad, R_pad = d.site_xpos[self.arm.site], d.site_xmat[self.arm.site].reshape(3, 3)
         if self.fast:
             return self.eye.imitate(x, R, pad, R_pad, self.eye_rng)
+        v, om = d.qvel[self.v0:self.v0+3] - self.arm.report()[1], d.qvel[self.v0+3:self.v0+6]
+        self.shot = self.shoot(R_pad.T @ (x - pad), R_pad.T @ R, R_pad.T @ v, om, self.expo, self.eye_rng)
+        k, near = self.pilot, None
+        if self.me.ready and d.time - k.last_seen < .5:
+            near = (self.tip @ R).T @ (k.kf.x[0] - self.me.p)
+        return self.eye(self.shot, R_pad.T @ self.tip @ R, near)        # 패드의 방향은 팔의 관절 각도로 안다
+
+    def shoot(self, x, R, v, om, expo, rng):
+        """지금 장면을 드론 카메라로 찍은 흑백 화면. x, R, v, om은 패드에서 본 드론의 상태."""
         if self.cam is None:
             self.cam = mujoco.Renderer(self.m, 2 * AF.CAM_H, 2 * AF.CAM_W)
             for f in (mujoco.mjtRndFlag.mjRND_SHADOW, mujoco.mjtRndFlag.mjRND_REFLECTION):
                 self.cam.scene.flags[f] = 0
-        self.cam.update_scene(d, camera="uav_down")
-        v, om = d.qvel[self.v0:self.v0+3] - self.arm.report()[1], d.qvel[self.v0+3:self.v0+6]
-        self.shot = self.eye.spoil(self.cam.render(), R_pad.T @ (x - pad), R_pad.T @ R, R_pad.T @ v, om, self.expo, self.eye_rng)
-        return self.eye(self.shot)
+        self.cam.update_scene(self.d, camera="uav_down")
+        return self.eye.spoil(self.cam.render(), x, R, v, om, expo, rng)
 
     def sense(self):
         """PC, 50Hz: 도착한 화면과 팔의 보고로 드론과 패드를 추정한다. 명령이 드론에 닿을 때(약 20ms 뒤)의 값으로 맞춰 둔다."""
@@ -258,7 +271,7 @@ class Sim:
 _sims = {}
 
 
-def run(motion="static", speed=.1, seed=0, view=False, tmax=20., wind=AF.GUST, fast=False, policy=None, catch=False, frame=AF.AIRFRAME):
+def run(motion="static", speed=.1, seed=0, view=False, tmax=20., wind=AF.GUST, fast=False, policy=None, catch=False, frame=AF.AIRFRAME, look="tag"):
     """착륙 한 번을 끝까지 돌린다. policy는 학습한 보정값 파일(.npz) 경로, catch=True면 팔이 착지를 돕는다.
 
     frame에는 hardware.Airframe이나 설정을 준다. "random"이면 seed마다 다른 기체로 난다.
@@ -266,8 +279,8 @@ def run(motion="static", speed=.1, seed=0, view=False, tmax=20., wind=AF.GUST, f
     if frame == "random":
         frame = AF.random_airframe(np.random.default_rng([seed, 2])); _sims.clear()
     frame = AF.DRONES.get(frame, frame)
-    key = (wind, tmax, fast, catch, frame)
-    s = _sims.get(key) or _sims.setdefault(key, Sim(wind, tmax, fast=fast, catch=catch, frame=frame))   # 장면을 한 번만 만든다
+    key = (wind, tmax, fast, catch, frame, look)
+    s = _sims.get(key) or _sims.setdefault(key, Sim(wind, tmax, fast=fast, catch=catch, frame=frame, look=look))   # 장면을 한 번만 만든다
     s.reset(motion, speed, seed)
     brain = None
     if policy:
@@ -317,9 +330,10 @@ if __name__ == "__main__":
     a.add_argument("--catch", action="store_true", help="드론이 낮게 내려오면 팔이 패드를 조금 움직여 받아 준다")
     a.add_argument("--policy", help="학습한 보정값 파일(.npz)")
     a.add_argument("--drone", choices=[*AF.DRONES, "random"], default="flix", help="기체. random은 seed마다 크기, 무게, 힘이 다르다")
+    a.add_argument("--pad", choices=LOOKS, default="tag", help="패드 그림: tag는 ArUco 태그, h는 헬기장 H, plain은 테두리 띠만(신경망을 따로 학습해야 한다)")
     a.add_argument("--video"); a.add_argument("--view", action="store_true")
     o = a.parse_args()
-    kw = dict(motion=o.motion, speed=o.speed, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone)
+    kw = dict(motion=o.motion, speed=o.speed, wind=o.wind, fast=o.fast, policy=o.policy, catch=o.catch, frame=o.drone, look=o.pad)
     if o.trials:
         rs = trials(o.trials, o.jobs, **kw)
         for r in rs:
@@ -333,5 +347,5 @@ if __name__ == "__main__":
         r = run(seed=o.seed, view=o.view, **kw); log = r.pop("log")
         if o.video:
             from render_video import save
-            save(o.video, [dict(log=log, motion=o.motion, speed=o.speed, drone=o.drone)])
+            save(o.video, [dict(log=log, motion=o.motion, speed=o.speed, drone=o.drone, look=o.pad)])
         print("성공" if r["ok"] else "실패", r)

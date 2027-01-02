@@ -72,11 +72,11 @@ def bracket():
     return minus([union(parts), *holes])
 
 
-def sheets(dpi=300):
-    """실제 크기로 뽑을 마커: A4 네 장에 패드 4분의 1씩. 인쇄할 때 '실제 크기(100%)'를 고른다."""
+def sheets(look, name, dpi=300):
+    """실제 크기로 뽑을 패드 그림: A4 네 장에 패드 4분의 1씩. 인쇄할 때 '실제 크기(100%)'를 고른다."""
     mm = dpi / 25.4
     n = int(round(2 * SIDE * mm)); n -= n % 2
-    full, h, pages = pad_image(n), n // 2, []
+    full, h, pages = pad_image(n, look=look), n // 2, []
     def page(img, text):
         p = np.full((int(297 * mm), int(210 * mm), 3), 255, np.uint8)
         y, x = int(40 * mm), (p.shape[1] - img.shape[1]) // 2
@@ -86,7 +86,7 @@ def sheets(dpi=300):
         pages.append(Image.fromarray(p))
     for i, (r, c) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
         page(full[r * h:(r + 1) * h, c * h:(c + 1) * h], f"pad {i + 1}/4  {SIDE:.0f} mm  print at 100%")
-    pages[0].save(os.path.join(OUT, "markers_a4.pdf"), save_all=True, append_images=pages[1:], resolution=dpi)
+    pages[0].save(os.path.join(OUT, name), save_all=True, append_images=pages[1:], resolution=dpi)
 
 
 if __name__ == "__main__":
@@ -100,4 +100,5 @@ if __name__ == "__main__":
         total += g * n
     paper = (2 * SIDE / 1000)**2 * 80 * 1.2
     print(f"종이와 풀 {paper:.0f}g, 나사 4개 2g을 더한 무게 {total + paper + 2:.0f}g (시뮬레이션에 넣은 값 {PAD_MASS * 1000:.0f}g)")
-    sheets()
+    sheets("tag", "markers_a4.pdf")
+    sheets("h", "pad_h_a4.pdf")
